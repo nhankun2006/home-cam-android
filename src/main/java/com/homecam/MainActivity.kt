@@ -102,6 +102,7 @@ import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 private val HomeCamColorScheme = darkColorScheme(
     primary = Color(0xFF4F8EF7),
@@ -174,8 +175,10 @@ class MainActivity : ComponentActivity() {
     private var onvifProfileToken by mutableStateOf("IPCProfilesToken0")
     private var onvifStatus by mutableStateOf<String?>(null)
     private var onvifPresets by mutableStateOf<List<OnvifPreset>>(emptyList())
-    private var ptzSpeed by mutableFloatStateOf(0.6f)
+    private var ptzSpeed by mutableFloatStateOf(0.8f)
     private var ptzMoveJob: Job? = null
+    private var ptzStopJob: Job? = null
+    private val ptzGeneration = AtomicLong(0L)
     private var showRebootDialog by mutableStateOf(false)
 
     private val recordingsDir: File
@@ -450,8 +453,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        ptzGeneration.incrementAndGet()
         ptzMoveJob?.cancel()
         ptzMoveJob = null
+        ptzStopJob?.cancel()
+        ptzStopJob = null
         stopAllRecording()
         releaseMediaPlayer()
         rtspPlayer.stop()
@@ -804,33 +810,45 @@ class MainActivity : ComponentActivity() {
             onvifStatus = "ONVIF chưa sẵn sàng"
             return
         }
+        val gen = ptzGeneration.incrementAndGet()
+        ptzStopJob?.cancel()
+        ptzStopJob = null
         ptzMoveJob?.cancel()
         ptzMoveJob = lifecycleScope.launch {
             val vx = pan * ptzSpeed
             val vy = tilt * ptzSpeed
             val vz = zoom * ptzSpeed
-            while (isActive) {
-                onvifStatus = when (val res = client.continuousMove(onvifProfileToken, vx, vy, vz)) {
+            val targetIntervalMs = 200L
+            while (isActive && ptzGeneration.get() == gen) {
+                val startedAt = System.currentTimeMillis()
+                val res = client.continuousMove(onvifProfileToken, vx, vy, vz, timeout = "PT5S")
+                if (ptzGeneration.get() != gen) break
+                onvifStatus = when (res) {
                     is OnvifResult.Ok -> "PTZ move (${String.format(Locale.US, "%.1f", vx)}, ${String.format(Locale.US, "%.1f", vy)}, z=${String.format(Locale.US, "%.1f", vz)})"
-                    is OnvifResult.Unsupported -> {
-                        return@launch
-                    }
+                    is OnvifResult.Unsupported -> return@launch
                     is OnvifResult.Error -> "PTZ lỗi: ${res.reason}"
                 }
-                delay(400L)
+                val elapsed = System.currentTimeMillis() - startedAt
+                val waitMs = (targetIntervalMs - elapsed).coerceAtLeast(0L)
+                if (waitMs > 0L) delay(waitMs)
             }
         }
     }
 
     private fun stopPtz() {
+        val gen = ptzGeneration.incrementAndGet()
         ptzMoveJob?.cancel()
         ptzMoveJob = null
+        ptzStopJob?.cancel()
         val client = onvifClient ?: return
-        lifecycleScope.launch {
-            onvifStatus = when (val res = client.stopPtz(onvifProfileToken)) {
-                is OnvifResult.Ok -> "PTZ stopped"
-                is OnvifResult.Unsupported -> res.reason
-                is OnvifResult.Error -> "PTZ stop lỗi: ${res.reason}"
+        ptzStopJob = lifecycleScope.launch {
+            val res = client.stopPtz(onvifProfileToken)
+            if (ptzGeneration.get() == gen) {
+                onvifStatus = when (res) {
+                    is OnvifResult.Ok -> "PTZ stopped"
+                    is OnvifResult.Unsupported -> res.reason
+                    is OnvifResult.Error -> "PTZ stop lỗi: ${res.reason}"
+                }
             }
         }
     }
@@ -1460,7 +1478,7 @@ private fun PtzPanel(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text("Speed:", color = Color(0xFFB8C0CC), fontSize = 11.sp)
-                        listOf(0.3f, 0.6f, 1.0f).forEach { s ->
+                        listOf(0.4f, 0.8f, 1.0f).forEach { s ->
                             val selected = kotlin.math.abs(speed - s) < 0.05f
                             HudChipButton(
                                 label = s.toString(),

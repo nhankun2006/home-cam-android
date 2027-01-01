@@ -36,8 +36,8 @@ android {
         applicationId "com.homecam"
         minSdk 24
         targetSdk 35
-        versionCode 2
-        versionName "2.2"
+        versionCode 3
+        versionName "2.3"
         buildConfigField "String", "DEFAULT_RTSP_BASE", "\"${defaultRtspBase}\""
         buildConfigField "String", "DEFAULT_NVR_BASE", "\"${defaultNvrBase}\""
     }

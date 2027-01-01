@@ -216,24 +216,28 @@ class OnvifClient(private val config: OnvifConfig) {
         profileToken: String,
         pan: Float,
         tilt: Float,
-        zoom: Float
+        zoom: Float,
+        timeout: String? = "PT5S"
     ): OnvifResult<Unit> = withContext(Dispatchers.IO) {
         val p = String.format(Locale.US, "%.2f", pan.coerceIn(-1f, 1f))
         val t = String.format(Locale.US, "%.2f", tilt.coerceIn(-1f, 1f))
         val z = String.format(Locale.US, "%.2f", zoom.coerceIn(-1f, 1f))
+        val timeoutXml = if (!timeout.isNullOrBlank()) "\n              <tptz:Timeout>${escapeXml(timeout)}</tptz:Timeout>" else ""
         val body = """
             <tptz:ContinuousMove>
               <tptz:ProfileToken>${escapeXml(profileToken)}</tptz:ProfileToken>
               <tptz:Velocity>
                 <tt:PanTilt x="$p" y="$t"/>
                 <tt:Zoom x="$z"/>
-              </tptz:Velocity>
+              </tptz:Velocity>$timeoutXml
             </tptz:ContinuousMove>
         """.trimIndent()
         val urls = candidateUrls(cachedCaps?.ptzXAddr)
-        when (val res = callSoap(urls, body, "http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove")) {
+        // Use the known-working URL first for lower PTZ latency.
+        val targetUrls = if (workingUrl != null) listOf(workingUrl!!) else urls
+        when (val res = callSoap(targetUrls, body, "http://www.onvif.org/ver20/ptz/wsdl/ContinuousMove")) {
             is OnvifResult.Ok -> {
-                Log.d(TAG, "ContinuousMove($p, $t, $z) OK")
+                Log.d(TAG, "ContinuousMove($p, $t, $z, timeout=$timeout) OK")
                 OnvifResult.Ok(Unit)
             }
             is OnvifResult.Unsupported -> res
@@ -243,7 +247,7 @@ class OnvifClient(private val config: OnvifConfig) {
 
     suspend fun stopPtz(profileToken: String): OnvifResult<Unit> = withContext(Dispatchers.IO) {
         if (!ptzStopSupported) {
-            return@withContext continuousMove(profileToken, 0f, 0f, 0f)
+            return@withContext continuousMove(profileToken, 0f, 0f, 0f, timeout = null)
         }
         val body = """
             <tptz:Stop>
@@ -264,11 +268,11 @@ class OnvifClient(private val config: OnvifConfig) {
             is OnvifResult.Unsupported -> {
                 ptzStopSupported = false
                 Log.d(TAG, "PTZ Stop unsupported -> caching fallback to ContinuousMove(0,0,0)")
-                continuousMove(profileToken, 0f, 0f, 0f)
+                continuousMove(profileToken, 0f, 0f, 0f, timeout = null)
             }
             is OnvifResult.Error -> {
                 Log.d(TAG, "PTZ Stop fallback -> ContinuousMove(0,0,0)")
-                continuousMove(profileToken, 0f, 0f, 0f)
+                continuousMove(profileToken, 0f, 0f, 0f, timeout = null)
             }
         }
     }
