@@ -1,0 +1,16 @@
+# Build outputs & Gradle
+.gradle/
+build/
+*.apk
+*.aab
+
+# Local config & secrets (DO NOT COMMIT)
+local.properties
+*.keystore
+*.jks
+
+# IDE / OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
