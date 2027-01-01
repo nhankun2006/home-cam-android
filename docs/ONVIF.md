@@ -19,6 +19,20 @@
    - `OnvifClient` classifies socket-close / `EOFException` / `ActionNotSupported` cleanly as `OnvifResult.Unsupported`.
    - For immediate event recording and playback on Yoosee, the app includes built-in local HEVC `.mp4` recording (`MediaMuxer`) and in-app playback (`MediaPlayer`).
 
+## Why SD Card Playback Cannot Be Extracted Directly (Yoosee fw `46.00.53`)
+
+Verified against `192.168.1.168`:
+- **ONVIF Profile G / Events**: `GetRecordings`, `FindRecordings`, `GetReplayUri`, and `CreatePullPointSubscription` all close the TCP socket without a response.
+- **FTP (port `21`)**: `inetd` accepts the connection but immediately fails with `inetd: can't execute '/sbin/ftpd': No such file or directory`.
+- **HTTP (`80` / `8080` / `8899`)**: closed; `GET /` on port `5000` returns empty response.
+- **RTSP (port `554`)**: serves live streams only (no playback URI or `clock=` archive support advertised in `OPTIONS`).
+- Yoosee SD card playback is exposed only over Gwelltimes/Yoosee's proprietary encrypted P2P protocol (used by the official Yoosee app).
+
+**Practical alternatives**:
+1. Record clips directly in the app using **REC** and play them back under **Events → Đã ghi**.
+2. Run a lightweight local NVR/event recorder (e.g. `~/Documents/home-cam-ai` with `ffmpeg`/YOLO) on a laptop/mini-PC/Pi to store motion/person clips and serve them back to this app.
+3. Use the official Yoosee app or remove the microSD card to read older camera-recorded files.
+
 ## ONVIF Compatibility Matrix
 
 | Feature | SOAP Action | Yoosee `46.00.53` | Standard ONVIF Cameras |
