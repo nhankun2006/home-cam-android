@@ -779,7 +779,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
             if (onvifRecordings.isEmpty() && onvifEvents.isEmpty()) {
-                recNotes.add("Gợi ý: bấm nút REC ở thanh dưới để ghi clip sự kiện trực tiếp trên máy và xem lại ở tab Đã ghi.")
+                recNotes.add("Camera không hỗ trợ ONVIF Events / Profile G trên firmware này.")
             }
             onvifEventsMessage = recNotes.joinToString("\n")
             isLoadingOnvifEvents = false
@@ -1247,11 +1247,6 @@ private fun HomeCamScreen(
                             onClick = onToggleAudio
                         )
                         ActionBoxButton(
-                            label = if (isRecording) "Stop REC" else "REC",
-                            color = if (isRecording) Color(0xFFD32F2F) else Color(0xFF4A2525),
-                            onClick = onToggleRecord
-                        )
-                        ActionBoxButton(
                             label = if (isPlaying) "Stop" else "Play",
                             color = if (isPlaying) Color(0xFFDC4C4C) else Color(0xFF2E9E5B),
                             onClick = onTogglePlay
@@ -1447,7 +1442,7 @@ private fun EventsPanel(
             if (tab == EventsTab.LOCAL) {
                 if (localRecordings.isEmpty()) {
                     Text(
-                        text = "Chưa có clip nào. Bấm REC khi đang xem Live để ghi lại sự kiện.",
+                        text = "Chưa có clip nào đã lưu trên máy.",
                         color = Color(0xFFB8C0CC),
                         fontSize = 12.sp
                     )
