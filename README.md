@@ -1,24 +1,27 @@
 # Home Cam (Android)
 
-App Android siêu nhẹ (**Kotlin + Jetpack Compose**) để xem trực tiếp luồng **RTSP H.265/HEVC** từ camera IP nhà (Yoosee 2 mắt / `HIipCamera`) — không cần backend, không cần Android Studio hay emulator.
-
-APK debug chỉ ~8.4 MB nhờ bỏ Media3/ExoPlayer và tự đọc RTP H.265 qua TCP interleaved đẩy thẳng vào hardware `MediaCodec`.
+App Android siêu nhẹ (**Kotlin + Jetpack Compose**) để xem trực tiếp luồng **RTSP H.265/HEVC**, điều khiển **ONVIF PTZ / Preset / Device**, ghi clip sự kiện **MP4** và **xem lại (Playback)** — không cần backend, không cần Android Studio hay emulator.
 
 ## Tính năng
 
+- **Xem trực tiếp cả 2 mắt camera** từ luồng `/onvif1` (`1920×2160` H.265, giữ nguyên tỷ lệ gốc, không crop).
 - **Direct RTSP TCP-interleaved client (`RtspHevcPlayer.kt`)**:
-  - Xử lý Digest Auth (`realm="HIipCamera"`), URL-decode ký tự đặc biệt (`%40` -> `@`).
+  - Xử lý Digest Auth (`realm="HIipCamera"`), URL-decode ký tự đặc biệt (`%40` → `@`).
   - Vượt qua quirk Yoosee khi server trả `Transport: RTP/AVP;...;interleaved=0-1` (thiếu `/TCP`).
-  - Depacketize RTP H.265 (RFC 7798: single, AP, FU; có hỗ trợ cơ bản H.264) → đẩy Annex-B NAL vào `MediaCodec` (`video/hevc`, low-latency).
-  - Gửi keep-alive `OPTIONS` mỗi 25s và **auto-reconnect** (backoff 1.5s → 3s → 5s) khi rớt Wi-Fi / timeout.
-- **Tối ưu xem 2 mắt camera từ 1 luồng `/onvif1` (`1920×2160`)**:
-  - Chuyển nhanh **Cả 2** / **Mắt trên** / **Mắt dưới** bằng `TextureView` + GPU `Matrix` crop (tiết kiệm pin & băng thông).
+  - Decode bằng hardware `MediaCodec` (`video/hevc`, low-latency), keep-alive `OPTIONS` mỗi 25s, **auto-reconnect**.
+- **Điều khiển ONVIF đầy đủ (`OnvifClient.kt`)**:
+  - Tự động kết nối ONVIF (`port 5000` mặc định, sửa được trong nút **URL**).
+  - PTZ: D-Pad nhấn-giữ để xoay (`ContinuousMove` / `Stop` với fallback `ContinuousMove(0,0,0)` cho Yoosee), Zoom `Z− / Z+`, `Home`, chọn tốc độ (`0.3 / 0.6 / 1.0`).
+  - Preset: tải danh sách, lưu preset mới, chuyển tới preset.
+  - Device: hiển thị Manufacturer / Model / Firmware / Profile token và **Reboot camera** (có hộp thoại xác nhận).
+- **Sự kiện & Playback (xem lại)**:
+  - **Đã ghi (Local)**: bấm **REC** ngay trên thanh dưới để ghi luồng H.265 trực tiếp ra file `.mp4` (qua `MediaMuxer`), xem lại trong app bằng `MediaPlayer` với thanh tua (`Slider`), Play/Pause, xoá clip.
+  - **ONVIF Profile G & Events**: hỗ trợ `GetRecordings` / `FindRecordings` / `GetReplayUri` và `CreatePullPointSubscription` / `PullMessages`. Với firmware không hỗ trợ (như Yoosee `46.00.53`), app thông báo rõ ràng.
 - **UI Jetpack Compose**:
-  - Chế độ **toàn màn hình (Full / Exit)** và **xoay ngang/dọc mượt** không ngắt stream.
+  - Chế độ **toàn màn hình (Full / Exit)**, xoay ngang/dọc mượt không ngắt stream.
   - Chạm vào video để ẩn/hiện HUD điều khiển.
-  - Nút chuyển **Cam 1 (`/onvif1`)**, **Cam 2 (`/onvif2`)**, **Play / Stop**.
-  - Thanh sửa **RTSP URL** ẩn/hiện qua nút **URL**, tự lưu vào `SharedPreferences`.
-  - Hiển thị trạng thái (`LIVE` / `CONNECT` / `RETRY` / `ERROR`), độ phân giải và FPS thực tế.
+
+Chi tiết tương thích & kiểm chứng ONVIF trên Yoosee: xem [docs/ONVIF.md](docs/ONVIF.md).
 
 ## Cấu hình
 
@@ -41,5 +44,5 @@ adb install -r build/outputs/apk/debug/HomeCam-debug.apk
 Xem log khi debug:
 
 ```bash
-adb logcat | grep -iE 'HomeCamRtsp|MediaCodec|AndroidRuntime|FATAL'
+adb logcat | grep -iE 'HomeCamRtsp|HomeCamOnvif|MediaCodec|AndroidRuntime|FATAL'
 ```

@@ -2,6 +2,7 @@ package com.homecam
 
 import android.media.MediaCodec
 import android.media.MediaFormat
+import android.media.MediaMuxer
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
@@ -9,6 +10,7 @@ import android.view.Surface
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
+import java.io.File
 import java.io.IOException
 import java.io.OutputStream
 import java.net.InetSocketAddress
@@ -62,9 +64,25 @@ class RtspHevcPlayer(
     private val onFpsUpdated: (Int) -> Unit
 ) {
     private val generation = AtomicInteger(0)
+    private val recorderLock = Any()
 
     @Volatile
     private var activeHandle: SessionHandle? = null
+
+    @Volatile
+    private var activeThread: Thread? = null
+
+    @Volatile
+    private var recordingFile: File? = null
+
+    @Volatile
+    private var activeMuxer: MuxerSession? = null
+
+    @Volatile
+    private var lastVideoWidth: Int = DEFAULT_WIDTH
+
+    @Volatile
+    private var lastVideoHeight: Int = DEFAULT_HEIGHT
 
     private class SessionHandle(val id: Int) {
         val running = AtomicBoolean(true)
@@ -81,8 +99,116 @@ class RtspHevcPlayer(
         }
     }
 
-    fun start(url: String, surface: Surface) {
-        stopInternal(emitIdle = false)
+    private class MuxerSession(
+        val file: File,
+        val mimeType: String,
+        val isHevc: Boolean,
+        val width: Int,
+        val height: Int,
+        val csd: ByteArray
+    ) {
+        private var muxer: MediaMuxer? = null
+        private var trackIndex = -1
+        private var started = false
+        private var hasWrittenSample = false
+        private var basePtsUs = -1L
+        private var lastWrittenPtsUs = -1L
+        private val bufferInfo = MediaCodec.BufferInfo()
+
+        fun start(): Boolean {
+            return try {
+                file.parentFile?.mkdirs()
+                val m = MediaMuxer(file.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                val fmt = MediaFormat.createVideoFormat(mimeType, width, height)
+                fmt.setByteBuffer("csd-0", ByteBuffer.wrap(csd))
+                trackIndex = m.addTrack(fmt)
+                m.start()
+                muxer = m
+                started = true
+                Log.i(TAG, "MP4 recorder started: ${file.name} (${width}x${height}, $mimeType)")
+                true
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to start MediaMuxer: ${e.message}", e)
+                try {
+                    muxer?.release()
+                } catch (_: Exception) {
+                }
+                muxer = null
+                started = false
+                false
+            }
+        }
+
+        fun writeNal(nal: ByteArray, ptsUs: Long, isKeyFrame: Boolean, paramSets: ByteArray?) {
+            val m = muxer ?: return
+            if (!started || trackIndex < 0) return
+            if (!hasWrittenSample && !isKeyFrame) return
+
+            val outBytes = if (isKeyFrame && paramSets != null && paramSets.isNotEmpty()) {
+                ByteArray(paramSets.size + START_CODE.size + nal.size).also { arr ->
+                    System.arraycopy(paramSets, 0, arr, 0, paramSets.size)
+                    System.arraycopy(START_CODE, 0, arr, paramSets.size, START_CODE.size)
+                    System.arraycopy(nal, 0, arr, paramSets.size + START_CODE.size, nal.size)
+                }
+            } else {
+                ByteArray(START_CODE.size + nal.size).also { arr ->
+                    System.arraycopy(START_CODE, 0, arr, 0, START_CODE.size)
+                    System.arraycopy(nal, 0, arr, START_CODE.size, nal.size)
+                }
+            }
+
+            if (basePtsUs < 0L) basePtsUs = ptsUs
+            var relPts = (ptsUs - basePtsUs).coerceAtLeast(0L)
+            if (relPts <= lastWrittenPtsUs) {
+                relPts = lastWrittenPtsUs + 1_000L
+            }
+            lastWrittenPtsUs = relPts
+
+            bufferInfo.set(
+                0,
+                outBytes.size,
+                relPts,
+                if (isKeyFrame) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+            )
+            try {
+                m.writeSampleData(trackIndex, ByteBuffer.wrap(outBytes), bufferInfo)
+                hasWrittenSample = true
+            } catch (e: Exception) {
+                Log.w(TAG, "MediaMuxer write error: ${e.message}")
+            }
+        }
+
+        fun stop(): File? {
+            val m = muxer
+            muxer = null
+            var validFile = false
+            if (m != null) {
+                try {
+                    if (started && hasWrittenSample) {
+                        m.stop()
+                        validFile = file.exists() && file.length() > 0L
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "MediaMuxer stop warning: ${e.message}")
+                }
+                try {
+                    m.release()
+                } catch (_: Exception) {
+                }
+            }
+            started = false
+            return if (validFile) {
+                Log.i(TAG, "MP4 saved: ${file.name} (${file.length()} bytes)")
+                file
+            } else {
+                if (file.exists()) file.delete()
+                null
+            }
+        }
+    }
+
+    fun start(url: String, surface: Surface, rangeHeader: String = "npt=0.000-") {
+        stopInternal(emitIdle = false, waitMs = 0L)
 
         val trimmed = url.trim()
         if (trimmed.isEmpty()) {
@@ -101,23 +227,75 @@ class RtspHevcPlayer(
         val handle = SessionHandle(id)
         activeHandle = handle
 
-        Thread({
-            runLoop(handle, endpoint, surface)
+        val thread = Thread({
+            runLoop(handle, endpoint, surface, rangeHeader)
         }, "RtspHevcPlayer-$id").apply {
             isDaemon = true
             start()
         }
+        activeThread = thread
     }
 
     fun stop() {
-        stopInternal(emitIdle = true)
+        stopInternal(emitIdle = true, waitMs = 0L)
     }
 
-    private fun stopInternal(emitIdle: Boolean) {
+    fun stopAndWait(timeoutMs: Long = 1500L) {
+        stopInternal(emitIdle = true, waitMs = timeoutMs)
+    }
+
+    fun startRecording(outputFile: File): Boolean {
+        synchronized(recorderLock) {
+            if (activeHandle == null) return false
+            stopRecordingLocked()
+            recordingFile = outputFile
+            return true
+        }
+    }
+
+    fun stopRecording(): File? {
+        synchronized(recorderLock) {
+            return stopRecordingLocked()
+        }
+    }
+
+    fun isRecording(): Boolean {
+        synchronized(recorderLock) {
+            return recordingFile != null
+        }
+    }
+
+    private fun stopRecordingLocked(): File? {
+        val mux = activeMuxer
+        activeMuxer = null
+        val pendingFile = recordingFile
+        recordingFile = null
+        return if (mux != null) {
+            mux.stop()
+        } else {
+            if (pendingFile != null && pendingFile.exists() && pendingFile.length() == 0L) {
+                pendingFile.delete()
+            }
+            null
+        }
+    }
+
+    private fun stopInternal(emitIdle: Boolean, waitMs: Long) {
         generation.incrementAndGet()
         val previous = activeHandle
+        val prevThread = activeThread
         activeHandle = null
+        activeThread = null
         previous?.cancel()
+        if (waitMs > 0L && prevThread != null && prevThread !== Thread.currentThread()) {
+            try {
+                prevThread.join(waitMs)
+            } catch (_: InterruptedException) {
+            }
+        }
+        synchronized(recorderLock) {
+            stopRecordingLocked()
+        }
         if (emitIdle) {
             onFpsUpdated(0)
             onStateChanged(StreamState.IDLE, null)
@@ -132,6 +310,8 @@ class RtspHevcPlayer(
 
     private fun emitVideoSize(handle: SessionHandle, width: Int, height: Int) {
         if (handle.running.get() && generation.get() == handle.id && width > 0 && height > 0) {
+            lastVideoWidth = width
+            lastVideoHeight = height
             onVideoSizeChanged(width, height)
         }
     }
@@ -142,7 +322,7 @@ class RtspHevcPlayer(
         }
     }
 
-    private fun runLoop(handle: SessionHandle, endpoint: RtspEndpoint, surface: Surface) {
+    private fun runLoop(handle: SessionHandle, endpoint: RtspEndpoint, surface: Surface, rangeHeader: String) {
         var attempt = 0
         val backoffs = longArrayOf(1500L, 3000L, 5000L)
 
@@ -259,7 +439,7 @@ class RtspHevcPlayer(
                 // 3. PLAY
                 val playHeaders = mutableMapOf(
                     "Session" to sessionId,
-                    "Range" to "npt=0.000-"
+                    "Range" to rangeHeader
                 )
                 if (realm != null && nonce != null) {
                     playHeaders["Authorization"] = buildDigestAuth(
@@ -267,7 +447,7 @@ class RtspHevcPlayer(
                     )
                 }
                 sendRtspRequest(output, "PLAY", descUri, cseq++, playHeaders)
-                Log.i(TAG, "PLAY sent (session=$sessionId)")
+                Log.i(TAG, "PLAY sent (session=$sessionId, range=$rangeHeader)")
 
                 // 4. Read interleaved RTP stream and decode directly via MediaCodec
                 val isHevc = videoInfo.mimeType == MediaFormat.MIMETYPE_VIDEO_HEVC
@@ -276,6 +456,11 @@ class RtspHevcPlayer(
                     surface = surface,
                     mimeType = videoInfo.mimeType,
                     isHevc = isHevc,
+                    recorderLock = recorderLock,
+                    getRecordingFile = { recordingFile },
+                    getActiveMuxer = { activeMuxer },
+                    setActiveMuxer = { activeMuxer = it },
+                    getVideoSize = { lastVideoWidth to lastVideoHeight },
                     onFirstFrame = {
                         hadLiveFrames = true
                         attempt = 0
@@ -524,6 +709,11 @@ class RtspHevcPlayer(
         private val surface: Surface,
         private val mimeType: String,
         private val isHevc: Boolean,
+        private val recorderLock: Any,
+        private val getRecordingFile: () -> File?,
+        private val getActiveMuxer: () -> MuxerSession?,
+        private val setActiveMuxer: (MuxerSession?) -> Unit,
+        private val getVideoSize: () -> Pair<Int, Int>,
         private val onFirstFrame: () -> Unit,
         private val onSize: (Int, Int) -> Unit,
         private val onFps: (Int) -> Unit
@@ -534,11 +724,59 @@ class RtspHevcPlayer(
         private var vps: ByteArray? = null
         private var sps: ByteArray? = null
         private var pps: ByteArray? = null
+        private var cachedParamSets: ByteArray? = null
+        private var videoWidth = 0
+        private var videoHeight = 0
         private var waitingForKeyframe = true
         private var firstFrameReported = false
         private val bufferInfo = MediaCodec.BufferInfo()
         private var frameCount = 0
         private var fpsWindowStartMs = SystemClock.elapsedRealtime()
+
+        private fun updateParamSets() {
+            val s = sps ?: return
+            val p = pps ?: return
+            val out = ByteArrayOutputStream()
+            if (isHevc) {
+                val v = vps ?: return
+                out.write(START_CODE)
+                out.write(v)
+            }
+            out.write(START_CODE)
+            out.write(s)
+            out.write(START_CODE)
+            out.write(p)
+            cachedParamSets = out.toByteArray()
+        }
+
+        private fun recordIfActive(nal: ByteArray, ptsUs: Long, isKeyFrame: Boolean, isConfigNal: Boolean) {
+            if (isConfigNal) return
+            synchronized(recorderLock) {
+                val targetFile = getRecordingFile() ?: return
+                var mux = getActiveMuxer()
+                if (mux == null) {
+                    val csd = cachedParamSets ?: return
+                    val (fallbackW, fallbackH) = getVideoSize()
+                    val w = if (videoWidth > 0) videoWidth else fallbackW
+                    val h = if (videoHeight > 0) videoHeight else fallbackH
+                    val created = MuxerSession(
+                        file = targetFile,
+                        mimeType = mimeType,
+                        isHevc = isHevc,
+                        width = w,
+                        height = h,
+                        csd = csd
+                    )
+                    if (created.start()) {
+                        setActiveMuxer(created)
+                        mux = created
+                    } else {
+                        return
+                    }
+                }
+                mux.writeNal(nal, ptsUs, isKeyFrame, cachedParamSets)
+            }
+        }
 
         fun onNal(nal: ByteArray, ptsUs: Long) {
             if (nal.isEmpty()) return
@@ -548,31 +786,38 @@ class RtspHevcPlayer(
                 when (nalType) {
                     32 -> {
                         vps = nal
+                        updateParamSets()
                         maybeInitCodec()
                     }
                     33 -> {
                         sps = nal
+                        updateParamSets()
                         maybeInitCodec()
                     }
                     34 -> {
                         pps = nal
+                        updateParamSets()
                         maybeInitCodec()
                     }
                 }
 
                 val dec = codec ?: return
+                val isKey = nalType in 19..21
+                val isConfig = nalType in 32..34
                 if (waitingForKeyframe) {
-                    if (nalType in 19..21) { // IDR_W_RADL, IDR_N_LP, CRA_NUT
+                    if (isKey) { // IDR_W_RADL, IDR_N_LP, CRA_NUT
                         waitingForKeyframe = false
                         Log.i(TAG, "Got HEVC keyframe (type=$nalType), starting render")
-                    } else if (nalType !in 32..34) {
+                    } else if (!isConfig) {
                         return
                     }
                 }
 
-                val flags = if (nalType in 32..34) {
+                recordIfActive(nal, ptsUs, isKeyFrame = isKey, isConfigNal = isConfig)
+
+                val flags = if (isConfig) {
                     MediaCodec.BUFFER_FLAG_CODEC_CONFIG
-                } else if (nalType in 19..21) {
+                } else if (isKey) {
                     MediaCodec.BUFFER_FLAG_KEY_FRAME
                 } else {
                     0
@@ -583,27 +828,33 @@ class RtspHevcPlayer(
                 when (nalType) {
                     7 -> {
                         sps = nal
+                        updateParamSets()
                         maybeInitCodec()
                     }
                     8 -> {
                         pps = nal
+                        updateParamSets()
                         maybeInitCodec()
                     }
                 }
 
                 val dec = codec ?: return
+                val isKey = nalType == 5
+                val isConfig = nalType == 7 || nalType == 8
                 if (waitingForKeyframe) {
-                    if (nalType == 5) { // IDR
+                    if (isKey) { // IDR
                         waitingForKeyframe = false
                         Log.i(TAG, "Got H264 keyframe, starting render")
-                    } else if (nalType != 7 && nalType != 8) {
+                    } else if (!isConfig) {
                         return
                     }
                 }
 
-                val flags = when (nalType) {
-                    7, 8 -> MediaCodec.BUFFER_FLAG_CODEC_CONFIG
-                    5 -> MediaCodec.BUFFER_FLAG_KEY_FRAME
+                recordIfActive(nal, ptsUs, isKeyFrame = isKey, isConfigNal = isConfig)
+
+                val flags = when {
+                    isConfig -> MediaCodec.BUFFER_FLAG_CODEC_CONFIG
+                    isKey -> MediaCodec.BUFFER_FLAG_KEY_FRAME
                     else -> 0
                 }
                 feedDecoder(dec, nal, ptsUs, flags)
@@ -679,6 +930,8 @@ class RtspHevcPlayer(
                         val height = readFormatHeight(fmt)
                         Log.i(TAG, "MediaCodec output format changed: ${width}x${height}")
                         if (width > 0 && height > 0) {
+                            videoWidth = width
+                            videoHeight = height
                             onSize(width, height)
                         }
                     }
