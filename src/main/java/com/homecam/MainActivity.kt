@@ -1,9 +1,13 @@
 package com.homecam
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.SurfaceTexture
 import android.media.MediaPlayer
+import android.net.Uri
 import android.os.Bundle
+import android.util.LruCache
 import android.view.Surface
 import android.view.TextureView
 import android.view.WindowManager
@@ -15,10 +19,13 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -62,13 +69,16 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -80,9 +90,15 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -98,8 +114,8 @@ private val HomeCamColorScheme = darkColorScheme(
     onSurface = Color(0xFFECEFF4)
 )
 
-private enum class ActivePanel { NONE, PTZ, EVENTS, SETTINGS }
-private enum class EventsTab { LOCAL, ONVIF }
+private enum class ActivePanel { NONE, PTZ, PLAYBACK, SETTINGS }
+private enum class PlaybackTab { VPS, LOCAL }
 
 class MainActivity : ComponentActivity() {
 
@@ -119,6 +135,7 @@ class MainActivity : ComponentActivity() {
     private var fps by mutableIntStateOf(0)
 
     private var rtspBase by mutableStateOf("")
+    private var nvrBase by mutableStateOf("")
     private var onvifPort by mutableIntStateOf(5000)
     private var currentCam by mutableIntStateOf(1)
     private var userWantsPlaying by mutableStateOf(true)
@@ -134,25 +151,31 @@ class MainActivity : ComponentActivity() {
     private var recordStartedAtMs by mutableStateOf(0L)
     private var localRecordings by mutableStateOf<List<File>>(emptyList())
 
-    // Playback state (local MP4 or ONVIF Replay URI)
+    // Playback state (local MP4 or remote VPS MP4)
     private var playbackClip by mutableStateOf<File?>(null)
-    private var playbackReplayLabel by mutableStateOf<String?>(null)
-    private var playbackReplayUri by mutableStateOf<String?>(null)
-    private var isLocalPlaybackPaused by mutableStateOf(false)
+    private var playbackRemoteRecording by mutableStateOf<NvrRecording?>(null)
+    private var isPlaybackPaused by mutableStateOf(false)
+    private var isPlaybackBuffering by mutableStateOf(false)
     private var playbackPositionMs by mutableIntStateOf(0)
     private var playbackDurationMs by mutableIntStateOf(0)
 
-    // ONVIF state
+    // VPS NVR state
+    private var nvrDates by mutableStateOf<List<NvrDateSummary>>(emptyList())
+    private var nvrSelectedDate by mutableStateOf<String?>(null)
+    private var nvrEventsOnly by mutableStateOf(false)
+    private var nvrRecordings by mutableStateOf<List<NvrRecording>>(emptyList())
+    private var nvrTotal by mutableIntStateOf(0)
+    private var nvrMessage by mutableStateOf<String?>(null)
+    private var isLoadingNvr by mutableStateOf(false)
+
+    // ONVIF state (PTZ & device info only)
     private var onvifDeviceInfo by mutableStateOf<OnvifDeviceInfo?>(null)
     private var onvifProfiles by mutableStateOf<List<OnvifProfile>>(emptyList())
     private var onvifProfileToken by mutableStateOf("IPCProfilesToken0")
     private var onvifStatus by mutableStateOf<String?>(null)
     private var onvifPresets by mutableStateOf<List<OnvifPreset>>(emptyList())
-    private var onvifRecordings by mutableStateOf<List<OnvifRecording>>(emptyList())
-    private var onvifEvents by mutableStateOf<List<OnvifEventItem>>(emptyList())
-    private var onvifEventsMessage by mutableStateOf<String?>(null)
-    private var isLoadingOnvifEvents by mutableStateOf(false)
     private var ptzSpeed by mutableFloatStateOf(0.6f)
+    private var ptzMoveJob: Job? = null
     private var showRebootDialog by mutableStateOf(false)
 
     private val recordingsDir: File
@@ -163,6 +186,8 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         rtspBase = prefs.getString("rtsp_base", BuildConfig.DEFAULT_RTSP_BASE).orEmpty()
+        nvrBase = prefs.getString("nvr_base", BuildConfig.DEFAULT_NVR_BASE).orEmpty()
+            .ifBlank { BuildConfig.DEFAULT_NVR_BASE }
         onvifPort = prefs.getInt("onvif_port", 5000).coerceIn(1, 65535)
         currentCam = prefs.getInt("cam_index", 1).coerceIn(1, 2)
         audioEnabled = prefs.getBoolean("audio_enabled", true)
@@ -181,7 +206,11 @@ class MainActivity : ComponentActivity() {
                     if (state != StreamState.LIVE && isRecording && !rtspPlayer.isRecording()) {
                         isRecording = false
                     }
-                    updateKeepScreenOn(userWantsPlaying && state != StreamState.IDLE || playbackClip != null)
+                    updateKeepScreenOn(
+                        (userWantsPlaying && state != StreamState.IDLE) ||
+                            playbackClip != null ||
+                            playbackRemoteRecording != null
+                    )
                 }
             },
             onVideoSizeChanged = { width, height ->
@@ -207,11 +236,12 @@ class MainActivity : ComponentActivity() {
         connectOnvif()
 
         setContent {
-            // Update playback progress periodically while playing local MP4
-            LaunchedEffect(playbackClip, isLocalPlaybackPaused) {
-                while (playbackClip != null) {
+            // Update playback progress periodically while playing local or VPS MP4
+            val isMediaPlayback = playbackClip != null || playbackRemoteRecording != null
+            LaunchedEffect(playbackClip, playbackRemoteRecording, isPlaybackPaused) {
+                while (playbackClip != null || playbackRemoteRecording != null) {
                     val mp = mediaPlayer
-                    if (mp != null) {
+                    if (mp != null && !isPlaybackBuffering) {
                         try {
                             playbackDurationMs = mp.duration.coerceAtLeast(0)
                             playbackPositionMs = mp.currentPosition.coerceAtLeast(0)
@@ -230,6 +260,7 @@ class MainActivity : ComponentActivity() {
                     videoHeight = videoHeight,
                     fps = fps,
                     rtspBase = rtspBase,
+                    nvrBase = nvrBase,
                     onvifPort = onvifPort,
                     currentCam = currentCam,
                     isPlaying = userWantsPlaying,
@@ -242,19 +273,23 @@ class MainActivity : ComponentActivity() {
                     showControls = showControls,
                     activePanel = activePanel,
                     playbackClip = playbackClip,
-                    playbackReplayLabel = playbackReplayLabel,
-                    isLocalPlaybackPaused = isLocalPlaybackPaused,
+                    playbackRemoteRecording = playbackRemoteRecording,
+                    isPlaybackPaused = isPlaybackPaused,
+                    isPlaybackBuffering = isPlaybackBuffering,
                     playbackPositionMs = playbackPositionMs,
                     playbackDurationMs = playbackDurationMs,
                     localRecordings = localRecordings,
+                    nvrDates = nvrDates,
+                    nvrSelectedDate = nvrSelectedDate,
+                    nvrEventsOnly = nvrEventsOnly,
+                    nvrRecordings = nvrRecordings,
+                    nvrTotal = nvrTotal,
+                    nvrMessage = nvrMessage,
+                    isLoadingNvr = isLoadingNvr,
                     onvifDeviceInfo = onvifDeviceInfo,
                     onvifProfileToken = onvifProfileToken,
                     onvifStatus = onvifStatus,
                     onvifPresets = onvifPresets,
-                    onvifRecordings = onvifRecordings,
-                    onvifEvents = onvifEvents,
-                    onvifEventsMessage = onvifEventsMessage,
-                    isLoadingOnvifEvents = isLoadingOnvifEvents,
                     ptzSpeed = ptzSpeed,
                     onToggleControls = { showControls = !showControls },
                     onToggleFullscreen = {
@@ -265,18 +300,23 @@ class MainActivity : ComponentActivity() {
                     onTogglePanel = { panel ->
                         activePanel = if (activePanel == panel) ActivePanel.NONE else panel
                         if (activePanel != ActivePanel.NONE) showControls = true
-                        if (activePanel == ActivePanel.EVENTS) refreshLocalRecordings()
+                        if (activePanel == ActivePanel.PLAYBACK) {
+                            refreshLocalRecordings()
+                            if (nvrRecordings.isEmpty() && !isLoadingNvr) {
+                                loadNvrRecordings(refreshDates = true)
+                            }
+                        }
                     },
                     onCamSelected = { cam ->
-                        if (cam != currentCam || playbackClip != null || playbackReplayUri != null) {
+                        if (cam != currentCam || isMediaPlayback) {
                             currentCam = cam
                             savePrefs()
                             returnToLive(forceStart = true)
                         }
                     },
                     onTogglePlay = {
-                        if (playbackClip != null) {
-                            toggleLocalPlaybackPause()
+                        if (playbackClip != null || playbackRemoteRecording != null) {
+                            togglePlaybackPause()
                         } else if (userWantsPlaying) {
                             stopAllRecording()
                             userWantsPlaying = false
@@ -293,12 +333,18 @@ class MainActivity : ComponentActivity() {
                         rtspPlayer.setAudioEnabled(audioEnabled)
                         savePrefs()
                     },
-                    onSaveSettings = { newBase, newPort ->
+                    onSaveSettings = { newBase, newNvrBase, newPort ->
                         rtspBase = newBase.trim()
+                        nvrBase = NvrClient.normalizeNvrBaseUrl(newNvrBase)
                         onvifPort = newPort.coerceIn(1, 65535)
                         savePrefs()
                         activePanel = ActivePanel.NONE
                         connectOnvif()
+                        nvrDates = emptyList()
+                        nvrSelectedDate = null
+                        nvrRecordings = emptyList()
+                        nvrTotal = 0
+                        nvrMessage = null
                         if (rtspBase.isNotBlank()) {
                             returnToLive(forceStart = true)
                         } else {
@@ -317,7 +363,7 @@ class MainActivity : ComponentActivity() {
                     onRequestReboot = { showRebootDialog = true },
                     onPlayLocalClip = { playLocalClip(it) },
                     onDeleteLocalClip = { deleteLocalClip(it) },
-                    onSeekLocalPlayback = { ms ->
+                    onSeekPlayback = { ms ->
                         try {
                             mediaPlayer?.seekTo(ms)
                             playbackPositionMs = ms
@@ -325,15 +371,24 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onReturnToLive = { returnToLive(forceStart = true) },
-                    onRefreshOnvifEvents = { loadOnvifEventsAndRecordings() },
-                    onPlayOnvifRecording = { rec -> playOnvifRecording(rec) },
+                    onRefreshNvr = { loadNvrRecordings(refreshDates = true) },
+                    onSelectNvrDate = { date ->
+                        nvrSelectedDate = date
+                        loadNvrRecordings(refreshDates = false)
+                    },
+                    onToggleNvrEventsOnly = {
+                        nvrEventsOnly = !nvrEventsOnly
+                        loadNvrRecordings(refreshDates = false)
+                    },
+                    onPlayNvrRecording = { rec -> playRemoteRecording(rec) },
                     onSurfaceReady = { surface ->
                         activeSurface = surface
                         val clip = playbackClip
+                        val remote = playbackRemoteRecording
                         if (clip != null) {
-                            startMediaPlayerOnSurface(clip, surface)
-                        } else if (playbackReplayUri != null) {
-                            rtspPlayer.start(playbackReplayUri!!, surface)
+                            startMediaPlayerOnSurface(clip.absolutePath, isRemote = false, surface = surface)
+                        } else if (remote != null) {
+                            startMediaPlayerOnSurface(remote.streamUrl, isRemote = true, surface = surface)
                         } else if (userWantsPlaying && currentRtspUrl().isNotEmpty()) {
                             rtspPlayer.start(currentRtspUrl(), surface)
                         }
@@ -380,10 +435,11 @@ class MainActivity : ComponentActivity() {
         val surface = activeSurface
         if (surface != null && surface.isValid) {
             val clip = playbackClip
+            val remote = playbackRemoteRecording
             if (clip != null) {
-                startMediaPlayerOnSurface(clip, surface)
-            } else if (playbackReplayUri != null) {
-                rtspPlayer.start(playbackReplayUri!!, surface)
+                startMediaPlayerOnSurface(clip.absolutePath, isRemote = false, surface = surface)
+            } else if (remote != null) {
+                startMediaPlayerOnSurface(remote.streamUrl, isRemote = true, surface = surface)
                 updateKeepScreenOn(true)
             } else if (userWantsPlaying && currentRtspUrl().isNotEmpty()) {
                 rtspPlayer.start(currentRtspUrl(), surface)
@@ -394,6 +450,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        ptzMoveJob?.cancel()
+        ptzMoveJob = null
         stopAllRecording()
         releaseMediaPlayer()
         rtspPlayer.stop()
@@ -422,6 +480,7 @@ class MainActivity : ComponentActivity() {
     private fun savePrefs() {
         prefs.edit()
             .putString("rtsp_base", rtspBase.trim())
+            .putString("nvr_base", nvrBase.trim())
             .putInt("onvif_port", onvifPort)
             .putInt("cam_index", currentCam)
             .putBoolean("audio_enabled", audioEnabled)
@@ -450,11 +509,11 @@ class MainActivity : ComponentActivity() {
     private fun returnToLive(forceStart: Boolean) {
         releaseMediaPlayer()
         playbackClip = null
-        playbackReplayLabel = null
-        playbackReplayUri = null
+        playbackRemoteRecording = null
+        isPlaybackBuffering = false
         playbackPositionMs = 0
         playbackDurationMs = 0
-        isLocalPlaybackPaused = false
+        isPlaybackPaused = false
         if (forceStart) {
             userWantsPlaying = true
             restartStream()
@@ -462,7 +521,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun toggleRecording() {
-        if (playbackClip != null || playbackReplayUri != null) {
+        if (playbackClip != null || playbackRemoteRecording != null) {
             onvifStatus = "Chỉ ghi được khi đang xem Live"
             return
         }
@@ -514,10 +573,10 @@ class MainActivity : ComponentActivity() {
             return
         }
         stopAllRecording()
-        playbackReplayLabel = null
-        playbackReplayUri = null
+        playbackRemoteRecording = null
         playbackClip = file
-        isLocalPlaybackPaused = false
+        isPlaybackPaused = false
+        isPlaybackBuffering = false
         playbackPositionMs = 0
         playbackDurationMs = 0
         activePanel = ActivePanel.NONE
@@ -526,15 +585,42 @@ class MainActivity : ComponentActivity() {
         val surface = activeSurface
         if (surface != null && surface.isValid) {
             rtspPlayer.stopAndWait(1500L)
-            startMediaPlayerOnSurface(file, surface)
+            startMediaPlayerOnSurface(file.absolutePath, isRemote = false, surface = surface)
         }
     }
 
-    private fun startMediaPlayerOnSurface(file: File, surface: Surface) {
+    private fun playRemoteRecording(rec: NvrRecording) {
+        if (rec.streamUrl.isBlank()) {
+            nvrMessage = "Bản ghi #${rec.id} không có stream URL"
+            return
+        }
+        stopAllRecording()
+        playbackClip = null
+        playbackRemoteRecording = rec
+        isPlaybackPaused = false
+        isPlaybackBuffering = true
+        playbackPositionMs = 0
+        playbackDurationMs = (rec.durationSec * 1000).toInt().coerceAtLeast(0)
+        activePanel = ActivePanel.NONE
+        showControls = true
+
+        val surface = activeSurface
+        if (surface != null && surface.isValid) {
+            rtspPlayer.stopAndWait(1500L)
+            startMediaPlayerOnSurface(rec.streamUrl, isRemote = true, surface = surface)
+        }
+    }
+
+    private fun startMediaPlayerOnSurface(source: String, isRemote: Boolean, surface: Surface) {
         releaseMediaPlayer()
+        isPlaybackBuffering = isRemote
         try {
             val mp = MediaPlayer().apply {
-                setDataSource(file.absolutePath)
+                if (isRemote) {
+                    setDataSource(this@MainActivity, Uri.parse(source))
+                } else {
+                    setDataSource(source)
+                }
                 setSurface(surface)
                 setOnVideoSizeChangedListener { _, w, h ->
                     if (w > 0 && h > 0) {
@@ -543,36 +629,52 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 setOnPreparedListener { player ->
+                    isPlaybackBuffering = false
                     playbackDurationMs = player.duration.coerceAtLeast(0)
                     player.start()
-                    isLocalPlaybackPaused = false
+                    isPlaybackPaused = false
                     updateKeepScreenOn(true)
                 }
+                setOnInfoListener { _, what, _ ->
+                    when (what) {
+                        MediaPlayer.MEDIA_INFO_BUFFERING_START -> isPlaybackBuffering = true
+                        MediaPlayer.MEDIA_INFO_BUFFERING_END,
+                        MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> isPlaybackBuffering = false
+                    }
+                    false
+                }
                 setOnCompletionListener {
-                    isLocalPlaybackPaused = true
+                    isPlaybackBuffering = false
+                    isPlaybackPaused = true
                     playbackPositionMs = playbackDurationMs
                 }
                 setOnErrorListener { _, what, extra ->
-                    onvifStatus = "Lỗi phát clip ($what/$extra)"
+                    isPlaybackBuffering = false
+                    val msg = "Lỗi phát clip ($what/$extra)"
+                    onvifStatus = msg
+                    if (isRemote) nvrMessage = msg
                     true
                 }
                 prepareAsync()
             }
             mediaPlayer = mp
         } catch (e: Exception) {
-            onvifStatus = "Không mở được clip: ${e.message}"
+            isPlaybackBuffering = false
+            val msg = "Không mở được clip: ${e.message}"
+            onvifStatus = msg
+            if (isRemote) nvrMessage = msg
         }
     }
 
-    private fun toggleLocalPlaybackPause() {
+    private fun togglePlaybackPause() {
         val mp = mediaPlayer ?: return
         try {
             if (mp.isPlaying) {
                 mp.pause()
-                isLocalPlaybackPaused = true
+                isPlaybackPaused = true
             } else {
                 mp.start()
-                isLocalPlaybackPaused = false
+                isPlaybackPaused = false
             }
         } catch (_: Exception) {
         }
@@ -601,22 +703,63 @@ class MainActivity : ComponentActivity() {
         refreshLocalRecordings()
     }
 
-    private fun playOnvifRecording(rec: OnvifRecording) {
-        val uri = rec.replayUri
-        if (uri.isNullOrBlank()) {
-            onvifEventsMessage = "Bản ghi ${rec.token} không có Replay URI"
+    private fun loadNvrRecordings(refreshDates: Boolean) {
+        val client = NvrClient(nvrBase)
+        if (client.baseUrl.isEmpty()) {
+            nvrMessage = "Chưa cấu hình URL VPS NVR (vào nút URL để nhập)."
             return
         }
-        stopAllRecording()
-        releaseMediaPlayer()
-        playbackClip = null
-        playbackReplayLabel = rec.sourceName.ifBlank { rec.token }
-        playbackReplayUri = uri
-        activePanel = ActivePanel.NONE
-        val surface = activeSurface
-        if (surface != null && surface.isValid) {
-            rtspPlayer.start(uri, surface)
-            updateKeepScreenOn(true)
+        isLoadingNvr = true
+        nvrMessage = "Đang tải clip từ VPS..."
+        lifecycleScope.launch {
+            var targetDate = nvrSelectedDate
+            if (refreshDates || targetDate == null) {
+                when (val datesRes = client.fetchDates()) {
+                    is NvrResult.Ok -> {
+                        nvrDates = datesRes.data
+                        if (datesRes.data.isEmpty()) {
+                            nvrSelectedDate = null
+                            nvrRecordings = emptyList()
+                            nvrTotal = 0
+                            nvrMessage = "Chưa có bản ghi nào trên VPS."
+                            isLoadingNvr = false
+                            return@launch
+                        }
+                        if (targetDate == null || datesRes.data.none { it.date == targetDate }) {
+                            targetDate = datesRes.data.first().date
+                            nvrSelectedDate = targetDate
+                        }
+                    }
+                    is NvrResult.Error -> {
+                        nvrMessage = datesRes.reason
+                        isLoadingNvr = false
+                        return@launch
+                    }
+                }
+            }
+
+            when (
+                val recRes = client.fetchRecordings(
+                    date = targetDate,
+                    eventsOnly = nvrEventsOnly,
+                    limit = 100,
+                    offset = 0
+                )
+            ) {
+                is NvrResult.Ok -> {
+                    nvrRecordings = recRes.data.items
+                    nvrTotal = recRes.data.total
+                    nvrMessage = when {
+                        recRes.data.items.isNotEmpty() -> null
+                        nvrEventsOnly -> "Không có sự kiện trong ngày ${targetDate.orEmpty()}."
+                        else -> "Không có clip nào trong ngày ${targetDate.orEmpty()}."
+                    }
+                }
+                is NvrResult.Error -> {
+                    nvrMessage = recRes.reason
+                }
+            }
+            isLoadingNvr = false
         }
     }
 
@@ -661,16 +804,27 @@ class MainActivity : ComponentActivity() {
             onvifStatus = "ONVIF chưa sẵn sàng"
             return
         }
-        lifecycleScope.launch {
-            onvifStatus = when (val res = client.continuousMove(onvifProfileToken, pan * ptzSpeed, tilt * ptzSpeed, zoom * ptzSpeed)) {
-                is OnvifResult.Ok -> "PTZ move (${String.format(Locale.US, "%.1f", pan * ptzSpeed)}, ${String.format(Locale.US, "%.1f", tilt * ptzSpeed)}, z=${String.format(Locale.US, "%.1f", zoom * ptzSpeed)})"
-                is OnvifResult.Unsupported -> res.reason
-                is OnvifResult.Error -> "PTZ lỗi: ${res.reason}"
+        ptzMoveJob?.cancel()
+        ptzMoveJob = lifecycleScope.launch {
+            val vx = pan * ptzSpeed
+            val vy = tilt * ptzSpeed
+            val vz = zoom * ptzSpeed
+            while (isActive) {
+                onvifStatus = when (val res = client.continuousMove(onvifProfileToken, vx, vy, vz)) {
+                    is OnvifResult.Ok -> "PTZ move (${String.format(Locale.US, "%.1f", vx)}, ${String.format(Locale.US, "%.1f", vy)}, z=${String.format(Locale.US, "%.1f", vz)})"
+                    is OnvifResult.Unsupported -> {
+                        return@launch
+                    }
+                    is OnvifResult.Error -> "PTZ lỗi: ${res.reason}"
+                }
+                delay(400L)
             }
         }
     }
 
     private fun stopPtz() {
+        ptzMoveJob?.cancel()
+        ptzMoveJob = null
         val client = onvifClient ?: return
         lifecycleScope.launch {
             onvifStatus = when (val res = client.stopPtz(onvifProfileToken)) {
@@ -743,49 +897,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun loadOnvifEventsAndRecordings() {
-        val client = onvifClient ?: run {
-            onvifEventsMessage = "ONVIF chưa kết nối"
-            return
-        }
-        isLoadingOnvifEvents = true
-        onvifEventsMessage = "Đang tải sự kiện & bản ghi ONVIF..."
-        lifecycleScope.launch {
-            val recNotes = mutableListOf<String>()
-            when (val recRes = client.getRecordings()) {
-                is OnvifResult.Ok -> {
-                    onvifRecordings = recRes.data
-                    recNotes.add("Bản ghi ONVIF: ${recRes.data.size}")
-                }
-                is OnvifResult.Unsupported -> {
-                    onvifRecordings = emptyList()
-                    recNotes.add(recRes.reason)
-                }
-                is OnvifResult.Error -> {
-                    recNotes.add("Lỗi Recording: ${recRes.reason}")
-                }
-            }
-            when (val evRes = client.pollEvents()) {
-                is OnvifResult.Ok -> {
-                    onvifEvents = evRes.data
-                    recNotes.add("Sự kiện ONVIF: ${evRes.data.size}")
-                }
-                is OnvifResult.Unsupported -> {
-                    onvifEvents = emptyList()
-                    recNotes.add(evRes.reason)
-                }
-                is OnvifResult.Error -> {
-                    recNotes.add("Lỗi Events: ${evRes.reason}")
-                }
-            }
-            if (onvifRecordings.isEmpty() && onvifEvents.isEmpty()) {
-                recNotes.add("Camera không hỗ trợ ONVIF Events / Profile G trên firmware này.")
-            }
-            onvifEventsMessage = recNotes.joinToString("\n")
-            isLoadingOnvifEvents = false
-        }
-    }
-
     private fun updateKeepScreenOn(enabled: Boolean) {
         if (enabled) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -814,6 +925,7 @@ private fun HomeCamScreen(
     videoHeight: Int,
     fps: Int,
     rtspBase: String,
+    nvrBase: String,
     onvifPort: Int,
     currentCam: Int,
     isPlaying: Boolean,
@@ -826,19 +938,23 @@ private fun HomeCamScreen(
     showControls: Boolean,
     activePanel: ActivePanel,
     playbackClip: File?,
-    playbackReplayLabel: String?,
-    isLocalPlaybackPaused: Boolean,
+    playbackRemoteRecording: NvrRecording?,
+    isPlaybackPaused: Boolean,
+    isPlaybackBuffering: Boolean,
     playbackPositionMs: Int,
     playbackDurationMs: Int,
     localRecordings: List<File>,
+    nvrDates: List<NvrDateSummary>,
+    nvrSelectedDate: String?,
+    nvrEventsOnly: Boolean,
+    nvrRecordings: List<NvrRecording>,
+    nvrTotal: Int,
+    nvrMessage: String?,
+    isLoadingNvr: Boolean,
     onvifDeviceInfo: OnvifDeviceInfo?,
     onvifProfileToken: String,
     onvifStatus: String?,
     onvifPresets: List<OnvifPreset>,
-    onvifRecordings: List<OnvifRecording>,
-    onvifEvents: List<OnvifEventItem>,
-    onvifEventsMessage: String?,
-    isLoadingOnvifEvents: Boolean,
     ptzSpeed: Float,
     onToggleControls: () -> Unit,
     onToggleFullscreen: () -> Unit,
@@ -847,7 +963,7 @@ private fun HomeCamScreen(
     onTogglePlay: () -> Unit,
     onToggleRecord: () -> Unit,
     onToggleAudio: () -> Unit,
-    onSaveSettings: (String, Int) -> Unit,
+    onSaveSettings: (String, String, Int) -> Unit,
     onPtzMove: (Float, Float, Float) -> Unit,
     onPtzStop: () -> Unit,
     onPtzHome: () -> Unit,
@@ -858,16 +974,19 @@ private fun HomeCamScreen(
     onRequestReboot: () -> Unit,
     onPlayLocalClip: (File) -> Unit,
     onDeleteLocalClip: (File) -> Unit,
-    onSeekLocalPlayback: (Int) -> Unit,
+    onSeekPlayback: (Int) -> Unit,
     onReturnToLive: () -> Unit,
-    onRefreshOnvifEvents: () -> Unit,
-    onPlayOnvifRecording: (OnvifRecording) -> Unit,
+    onRefreshNvr: () -> Unit,
+    onSelectNvrDate: (String) -> Unit,
+    onToggleNvrEventsOnly: () -> Unit,
+    onPlayNvrRecording: (NvrRecording) -> Unit,
     onSurfaceReady: (Surface) -> Unit,
     onSurfaceDestroyed: () -> Unit
 ) {
     var draftUrl by remember(rtspBase) { mutableStateOf(rtspBase) }
+    var draftNvrUrl by remember(nvrBase) { mutableStateOf(nvrBase) }
     var draftPort by remember(onvifPort) { mutableStateOf(onvifPort.toString()) }
-    var eventsTab by remember { mutableStateOf(EventsTab.LOCAL) }
+    var playbackTab by remember { mutableStateOf(PlaybackTab.VPS) }
     var recElapsedSec by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(isRecording, recordStartedAtMs) {
@@ -878,7 +997,7 @@ private fun HomeCamScreen(
         recElapsedSec = 0
     }
 
-    val isPlaybackMode = playbackClip != null || playbackReplayLabel != null
+    val isPlaybackMode = playbackClip != null || playbackRemoteRecording != null
 
     DisposableEffect(Unit) {
         onDispose {}
@@ -932,8 +1051,10 @@ private fun HomeCamScreen(
             )
         }
 
-        // Loading / reconnecting overlay (live mode only)
-        if (!isPlaybackMode && (streamState == StreamState.CONNECTING || streamState == StreamState.RECONNECTING)) {
+        // Loading / buffering / reconnecting overlay
+        if ((!isPlaybackMode && (streamState == StreamState.CONNECTING || streamState == StreamState.RECONNECTING)) ||
+            (isPlaybackMode && isPlaybackBuffering)
+        ) {
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
@@ -943,18 +1064,22 @@ private fun HomeCamScreen(
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 CircularProgressIndicator(
-                    color = if (streamState == StreamState.RECONNECTING) Color(0xFFFFB74D) else Color(0xFF4F8EF7),
+                    color = if (!isPlaybackMode && streamState == StreamState.RECONNECTING) Color(0xFFFFB74D) else Color(0xFF4F8EF7),
                     strokeWidth = 2.5.dp,
                     modifier = Modifier.size(28.dp)
                 )
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    text = if (streamState == StreamState.RECONNECTING) "Reconnecting..." else "Connecting...",
+                    text = when {
+                        isPlaybackMode -> "Đang tải clip từ VPS..."
+                        streamState == StreamState.RECONNECTING -> "Reconnecting..."
+                        else -> "Connecting..."
+                    },
                     color = Color.White,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium
                 )
-                if (!statusDetail.isNullOrBlank()) {
+                if (!isPlaybackMode && !statusDetail.isNullOrBlank()) {
                     Spacer(Modifier.height(4.dp))
                     Text(
                         text = statusDetail,
@@ -991,7 +1116,7 @@ private fun HomeCamScreen(
                             Text(
                                 text = when {
                                     playbackClip != null -> playbackClip.name
-                                    playbackReplayLabel != null -> "Replay: $playbackReplayLabel"
+                                    playbackRemoteRecording != null -> playbackRemoteRecording.displayShortTitle()
                                     else -> "Home Cam $currentCam"
                                 },
                                 color = Color.White,
@@ -1026,9 +1151,8 @@ private fun HomeCamScreen(
 
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         HudChipButton("PTZ", activePanel == ActivePanel.PTZ) { onTogglePanel(ActivePanel.PTZ) }
-                        HudChipButton("Events", activePanel == ActivePanel.EVENTS) { onTogglePanel(ActivePanel.EVENTS) }
+                        HudChipButton("Phát lại", activePanel == ActivePanel.PLAYBACK) { onTogglePanel(ActivePanel.PLAYBACK) }
                         HudChipButton("URL", activePanel == ActivePanel.SETTINGS) { onTogglePanel(ActivePanel.SETTINGS) }
-                        HudChipButton(if (isFullscreen) "Exit" else "Full", isFullscreen, onToggleFullscreen)
                     }
                 }
             }
@@ -1084,24 +1208,30 @@ private fun HomeCamScreen(
                     )
                 }
 
-                // Active Panel: Events & Playback
-                AnimatedVisibility(visible = activePanel == ActivePanel.EVENTS) {
-                    EventsPanel(
-                        tab = eventsTab,
-                        onTabChange = { eventsTab = it },
+                // Active Panel: Playback (VPS + Local)
+                AnimatedVisibility(visible = activePanel == ActivePanel.PLAYBACK) {
+                    PlaybackPanel(
+                        tab = playbackTab,
+                        onTabChange = { playbackTab = it },
+                        nvrDates = nvrDates,
+                        nvrSelectedDate = nvrSelectedDate,
+                        nvrEventsOnly = nvrEventsOnly,
+                        nvrRecordings = nvrRecordings,
+                        nvrTotal = nvrTotal,
+                        nvrMessage = nvrMessage,
+                        isLoadingNvr = isLoadingNvr,
+                        playingRemoteId = playbackRemoteRecording?.id,
                         localRecordings = localRecordings,
-                        onvifRecordings = onvifRecordings,
-                        onvifEvents = onvifEvents,
-                        onvifMessage = onvifEventsMessage,
-                        isLoadingOnvif = isLoadingOnvifEvents,
+                        onRefreshNvr = onRefreshNvr,
+                        onSelectDate = onSelectNvrDate,
+                        onToggleEventsOnly = onToggleNvrEventsOnly,
+                        onPlayRemote = onPlayNvrRecording,
                         onPlayLocal = onPlayLocalClip,
-                        onDeleteLocal = onDeleteLocalClip,
-                        onRefreshOnvif = onRefreshOnvifEvents,
-                        onPlayOnvifRecording = onPlayOnvifRecording
+                        onDeleteLocal = onDeleteLocalClip
                     )
                 }
 
-                // Active Panel: URL / ONVIF Settings
+                // Active Panel: URL / VPS / ONVIF Settings
                 AnimatedVisibility(visible = activePanel == ActivePanel.SETTINGS) {
                     ComposeSurface(
                         color = Color(0xFF151A22),
@@ -1124,9 +1254,28 @@ private fun HomeCamScreen(
                                 onValueChange = { draftUrl = it },
                                 singleLine = true,
                                 placeholder = { Text("rtsp://admin:pass%40@192.168.1.168:554") },
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = Color(0xFF4F8EF7),
+                                    unfocusedBorderColor = Color(0xFF384355),
+                                    focusedTextColor = Color.White,
+                                    unfocusedTextColor = Color.White
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Text(
+                                text = "VPS NVR URL (phát lại qua Tailscale)",
+                                color = Color(0xFFB8C0CC),
+                                fontSize = 12.sp
+                            )
+                            OutlinedTextField(
+                                value = draftNvrUrl,
+                                onValueChange = { draftNvrUrl = it },
+                                singleLine = true,
+                                placeholder = { Text("http://100.122.199.127:8080") },
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                                 keyboardActions = KeyboardActions(
-                                    onDone = { onSaveSettings(draftUrl, draftPort.toIntOrNull() ?: 5000) }
+                                    onDone = { onSaveSettings(draftUrl, draftNvrUrl, draftPort.toIntOrNull() ?: 5000) }
                                 ),
                                 colors = OutlinedTextFieldDefaults.colors(
                                     focusedBorderColor = Color(0xFF4F8EF7),
@@ -1163,7 +1312,7 @@ private fun HomeCamScreen(
                                     Text("Reboot", fontSize = 12.sp)
                                 }
                                 Button(
-                                    onClick = { onSaveSettings(draftUrl, draftPort.toIntOrNull() ?: 5000) },
+                                    onClick = { onSaveSettings(draftUrl, draftNvrUrl, draftPort.toIntOrNull() ?: 5000) },
                                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4F8EF7))
                                 ) {
                                     Text("Save", fontSize = 12.sp)
@@ -1185,10 +1334,10 @@ private fun HomeCamScreen(
                 // Bottom Action Bar: Playback mode OR Live mode
                 if (isPlaybackMode) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        if (playbackClip != null && playbackDurationMs > 0) {
+                        if (playbackDurationMs > 0) {
                             Slider(
                                 value = playbackPositionMs.toFloat().coerceIn(0f, playbackDurationMs.toFloat()),
-                                onValueChange = { onSeekLocalPlayback(it.toInt()) },
+                                onValueChange = { onSeekPlayback(it.toInt()) },
                                 valueRange = 0f..playbackDurationMs.toFloat(),
                                 colors = SliderDefaults.colors(
                                     thumbColor = Color(0xFF4F8EF7),
@@ -1202,26 +1351,18 @@ private fun HomeCamScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            if (playbackClip != null) {
-                                ActionBoxButton(
-                                    label = if (isLocalPlaybackPaused) "Play" else "Pause",
-                                    color = Color(0xFF4F8EF7),
-                                    onClick = onTogglePlay
-                                )
-                                Text(
-                                    text = "${formatDuration(playbackPositionMs)} / ${formatDuration(playbackDurationMs)}",
-                                    color = Color(0xFFC2CAD6),
-                                    fontSize = 12.sp,
-                                    modifier = Modifier.weight(1f)
-                                )
-                            } else {
-                                Text(
-                                    text = "Đang phát lại bản ghi ONVIF",
-                                    color = Color(0xFFC2CAD6),
-                                    fontSize = 12.sp,
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
+                            ActionBoxButton(
+                                label = if (isPlaybackPaused) "Play" else "Pause",
+                                color = Color(0xFF4F8EF7),
+                                onClick = onTogglePlay
+                            )
+                            Text(
+                                text = "${formatDuration(playbackPositionMs)} / ${formatDuration(playbackDurationMs)}",
+                                color = Color(0xFFC2CAD6),
+                                fontSize = 12.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            HudChipButton("Danh sách", false) { onTogglePanel(ActivePanel.PLAYBACK) }
                             ActionBoxButton(
                                 label = "Live",
                                 color = Color(0xFF2E9E5B),
@@ -1245,11 +1386,6 @@ private fun HomeCamScreen(
                                 else -> Color(0xFF2B323D)
                             },
                             onClick = onToggleAudio
-                        )
-                        ActionBoxButton(
-                            label = if (isPlaying) "Stop" else "Play",
-                            color = if (isPlaying) Color(0xFFDC4C4C) else Color(0xFF2E9E5B),
-                            onClick = onTogglePlay
                         )
                     }
                 }
@@ -1318,7 +1454,6 @@ private fun PtzPanel(
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         HoldPtzButton("Z−", widthDp = 52, onPress = { onMove(0f, 0f, -1f) }, onRelease = onStop)
                         HoldPtzButton("Z+", widthDp = 52, onPress = { onMove(0f, 0f, 1f) }, onRelease = onStop)
-                        ActionBoxButton("Home", Color(0xFF283C5E), onHome)
                     }
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1373,6 +1508,8 @@ private fun HoldPtzButton(
     onRelease: () -> Unit
 ) {
     var pressed by remember { mutableStateOf(false) }
+    val currentOnPress by rememberUpdatedState(onPress)
+    val currentOnRelease by rememberUpdatedState(onRelease)
     Box(
         modifier = Modifier
             .width(widthDp.dp)
@@ -1381,15 +1518,17 @@ private fun HoldPtzButton(
             .background(if (pressed) Color(0xFF4F8EF7) else Color(0xFF232C3B))
             .border(1.dp, if (pressed) Color(0xFF82B1FF) else Color(0xFF39465C), RoundedCornerShape(10.dp))
             .pointerInput(Unit) {
-                detectTapGestures(
-                    onPress = {
-                        pressed = true
-                        onPress()
-                        tryAwaitRelease()
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    pressed = true
+                    currentOnPress()
+                    try {
+                        waitForUpOrCancellation()
+                    } finally {
                         pressed = false
-                        onRelease()
+                        currentOnRelease()
                     }
-                )
+                }
             },
         contentAlignment = Alignment.Center
     ) {
@@ -1398,25 +1537,31 @@ private fun HoldPtzButton(
 }
 
 @Composable
-private fun EventsPanel(
-    tab: EventsTab,
-    onTabChange: (EventsTab) -> Unit,
+private fun PlaybackPanel(
+    tab: PlaybackTab,
+    onTabChange: (PlaybackTab) -> Unit,
+    nvrDates: List<NvrDateSummary>,
+    nvrSelectedDate: String?,
+    nvrEventsOnly: Boolean,
+    nvrRecordings: List<NvrRecording>,
+    nvrTotal: Int,
+    nvrMessage: String?,
+    isLoadingNvr: Boolean,
+    playingRemoteId: Int?,
     localRecordings: List<File>,
-    onvifRecordings: List<OnvifRecording>,
-    onvifEvents: List<OnvifEventItem>,
-    onvifMessage: String?,
-    isLoadingOnvif: Boolean,
+    onRefreshNvr: () -> Unit,
+    onSelectDate: (String) -> Unit,
+    onToggleEventsOnly: () -> Unit,
+    onPlayRemote: (NvrRecording) -> Unit,
     onPlayLocal: (File) -> Unit,
-    onDeleteLocal: (File) -> Unit,
-    onRefreshOnvif: () -> Unit,
-    onPlayOnvifRecording: (OnvifRecording) -> Unit
+    onDeleteLocal: (File) -> Unit
 ) {
     ComposeSurface(
         color = Color(0xE6151A22),
         shape = RoundedCornerShape(14.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(max = 260.dp)
+            .heightIn(max = 380.dp)
             .border(1.dp, Color(0xFF283140), RoundedCornerShape(14.dp))
     ) {
         Column(
@@ -1431,15 +1576,132 @@ private fun EventsPanel(
                     .padding(3.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                EventsTabChip("Đã ghi (${localRecordings.size})", tab == EventsTab.LOCAL, Modifier.weight(1f)) {
-                    onTabChange(EventsTab.LOCAL)
+                val vpsLabel = if (nvrTotal > 0) "VPS ($nvrTotal)" else "VPS"
+                PlaybackTabChip(vpsLabel, tab == PlaybackTab.VPS, Modifier.weight(1f)) {
+                    onTabChange(PlaybackTab.VPS)
                 }
-                EventsTabChip("ONVIF", tab == EventsTab.ONVIF, Modifier.weight(1f)) {
-                    onTabChange(EventsTab.ONVIF)
+                PlaybackTabChip("Trên máy (${localRecordings.size})", tab == PlaybackTab.LOCAL, Modifier.weight(1f)) {
+                    onTabChange(PlaybackTab.LOCAL)
                 }
             }
 
-            if (tab == EventsTab.LOCAL) {
+            if (tab == PlaybackTab.VPS) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    LazyRow(
+                        modifier = Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(nvrDates, key = { it.date }) { d ->
+                            HudChipButton(
+                                label = "${d.date.takeLast(5)} (${d.count})",
+                                active = d.date == nvrSelectedDate
+                            ) {
+                                onSelectDate(d.date)
+                            }
+                        }
+                    }
+                    HudChipButton("Sự kiện", nvrEventsOnly) { onToggleEventsOnly() }
+                    HudChipButton(if (isLoadingNvr) "..." else "Tải lại", false) {
+                        if (!isLoadingNvr) onRefreshNvr()
+                    }
+                }
+
+                if (isLoadingNvr && nvrRecordings.isEmpty()) {
+                    Row(
+                        modifier = Modifier.padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            color = Color(0xFF4F8EF7),
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text("Đang tải danh sách clip từ VPS...", color = Color(0xFFB8C0CC), fontSize = 12.sp)
+                    }
+                } else if (!nvrMessage.isNullOrBlank()) {
+                    Text(nvrMessage, color = Color(0xFFFFCC80), fontSize = 11.sp)
+                }
+
+                if (nvrRecordings.isNotEmpty()) {
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.heightIn(max = 260.dp)
+                    ) {
+                        items(nvrRecordings, key = { it.id }) { rec ->
+                            val isPlayingThis = playingRemoteId == rec.id
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (isPlayingThis) Color(0xFF233A59) else Color(0xFF1E2633))
+                                    .border(
+                                        width = 1.dp,
+                                        color = if (isPlayingThis) Color(0xFF4F8EF7) else Color.Transparent,
+                                        shape = RoundedCornerShape(10.dp)
+                                    )
+                                    .clickable { onPlayRemote(rec) }
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                NvrThumbnail(
+                                    url = rec.thumbUrl,
+                                    modifier = Modifier
+                                        .width(72.dp)
+                                        .height(54.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(Color(0xFF0E1319))
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = rec.displayTimeRange(),
+                                            color = Color.White,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                        if (rec.isEvent) {
+                                            Text(
+                                                text = if (rec.personCount > 0) "Người (${rec.personCount})" else rec.eventType,
+                                                color = Color(0xFFFFB74D),
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                        if (rec.pinned) {
+                                            Text(
+                                                text = "Ghim",
+                                                color = Color(0xFF81C784),
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = "${rec.camera} • ${formatDuration((rec.durationSec * 1000).toInt())} • ${formatSizeMb(rec.sizeBytes)}",
+                                        color = Color(0xFFB8C0CC),
+                                        fontSize = 11.sp
+                                    )
+                                }
+                                Text(
+                                    text = if (isPlayingThis) "Đang phát" else "Phát",
+                                    color = if (isPlayingThis) Color(0xFF64B5F6) else Color(0xFF81C784),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
                 if (localRecordings.isEmpty()) {
                     Text(
                         text = "Chưa có clip nào đã lưu trên máy.",
@@ -1449,7 +1711,7 @@ private fun EventsPanel(
                 } else {
                     LazyColumn(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.heightIn(max = 180.dp)
+                        modifier = Modifier.heightIn(max = 200.dp)
                     ) {
                         items(localRecordings, key = { it.absolutePath }) { file ->
                             Row(
@@ -1475,63 +1737,13 @@ private fun EventsPanel(
                         }
                     }
                 }
-            } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("ONVIF Profile G & Events", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                    HudChipButton(if (isLoadingOnvif) "Đang tải..." else "Tải sự kiện", false) {
-                        if (!isLoadingOnvif) onRefreshOnvif()
-                    }
-                }
-                if (!onvifMessage.isNullOrBlank()) {
-                    Text(onvifMessage, color = Color(0xFFFFCC80), fontSize = 11.sp)
-                }
-                if (onvifRecordings.isNotEmpty() || onvifEvents.isNotEmpty()) {
-                    LazyColumn(
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.heightIn(max = 150.dp)
-                    ) {
-                        items(onvifRecordings) { rec ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(Color(0xFF1E2D3D))
-                                    .clickable { onPlayOnvifRecording(rec) }
-                                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text("Bản ghi: ${rec.sourceName}", color = Color.White, fontSize = 12.sp)
-                                    Text("${rec.earliestTime} → ${rec.latestTime}", color = Color(0xFFB8C0CC), fontSize = 10.sp)
-                                }
-                                Text("Phát", color = Color(0xFF81C784), fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                        items(onvifEvents) { ev ->
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(Color(0xFF1E2633))
-                                    .padding(horizontal = 10.dp, vertical = 6.dp)
-                            ) {
-                                Text(ev.topic, color = Color(0xFF90CAF9), fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                                Text("${ev.timestamp} • ${ev.message}", color = Color(0xFFB8C0CC), fontSize = 10.sp)
-                            }
-                        }
-                    }
-                }
             }
         }
     }
 }
 
 @Composable
-private fun EventsTabChip(
+private fun PlaybackTabChip(
     label: String,
     active: Boolean,
     modifier: Modifier = Modifier,
@@ -1641,6 +1853,64 @@ private fun CamButton(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
+    }
+}
+
+private val nvrThumbCache = object : LruCache<String, Bitmap>(8 * 1024 * 1024) {
+    override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+}
+
+@Composable
+private fun NvrThumbnail(url: String, modifier: Modifier = Modifier) {
+    var bitmap by remember(url) { mutableStateOf(nvrThumbCache.get(url)) }
+
+    LaunchedEffect(url) {
+        if (bitmap != null || url.isBlank()) return@LaunchedEffect
+        val loaded = withContext(Dispatchers.IO) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 5000
+                    readTimeout = 8000
+                    requestMethod = "GET"
+                }
+                if (conn.responseCode in 200..299) {
+                    val bytes = conn.inputStream.use { it.readBytes() }
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                    var sample = 1
+                    while (bounds.outWidth / sample > 360 || bounds.outHeight / sample > 360) {
+                        sample *= 2
+                    }
+                    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                } else {
+                    null
+                }
+            } catch (_: Exception) {
+                null
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        if (loaded != null) {
+            nvrThumbCache.put(url, loaded)
+            bitmap = loaded
+        }
+    }
+
+    Box(modifier = modifier, contentAlignment = Alignment.Center) {
+        val bmp = bitmap
+        if (bmp != null) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Text(text = "▶", color = Color(0xFF4A5568), fontSize = 14.sp)
+        }
     }
 }
 
