@@ -1,0 +1,1011 @@
+package com.homecam
+
+import android.media.MediaCodec
+import android.media.MediaFormat
+import android.os.Build
+import android.os.SystemClock
+import android.util.Log
+import android.view.Surface
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.EOFException
+import java.io.IOException
+import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.URLDecoder
+import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.regex.Pattern
+
+enum class StreamState {
+    IDLE,
+    CONNECTING,
+    LIVE,
+    RECONNECTING,
+    ERROR
+}
+
+private data class RtspEndpoint(
+    val host: String,
+    val port: Int,
+    val path: String,
+    val user: String,
+    val password: String
+) {
+    val requestUri: String
+        get() = "rtsp://$host:$port$path"
+}
+
+private data class RtspResponse(
+    val statusLine: String,
+    val statusCode: Int,
+    val headers: Map<String, String>,
+    val body: ByteArray
+)
+
+private data class SdpVideoInfo(
+    val mimeType: String,
+    val controlUri: String,
+    val sps: ByteArray? = null,
+    val pps: ByteArray? = null,
+    val vps: ByteArray? = null
+)
+
+class RtspHevcPlayer(
+    private val onStateChanged: (StreamState, String?) -> Unit,
+    private val onVideoSizeChanged: (Int, Int) -> Unit,
+    private val onFpsUpdated: (Int) -> Unit
+) {
+    private val generation = AtomicInteger(0)
+
+    @Volatile
+    private var activeHandle: SessionHandle? = null
+
+    private class SessionHandle(val id: Int) {
+        val running = AtomicBoolean(true)
+
+        @Volatile
+        var socket: Socket? = null
+
+        fun cancel() {
+            running.set(false)
+            try {
+                socket?.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun start(url: String, surface: Surface) {
+        stopInternal(emitIdle = false)
+
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) {
+            onStateChanged(StreamState.ERROR, "RTSP URL is empty")
+            return
+        }
+
+        val endpoint = try {
+            parseRtspUrl(trimmed)
+        } catch (e: Exception) {
+            onStateChanged(StreamState.ERROR, "Invalid RTSP URL: ${e.message}")
+            return
+        }
+
+        val id = generation.incrementAndGet()
+        val handle = SessionHandle(id)
+        activeHandle = handle
+
+        Thread({
+            runLoop(handle, endpoint, surface)
+        }, "RtspHevcPlayer-$id").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    fun stop() {
+        stopInternal(emitIdle = true)
+    }
+
+    private fun stopInternal(emitIdle: Boolean) {
+        generation.incrementAndGet()
+        val previous = activeHandle
+        activeHandle = null
+        previous?.cancel()
+        if (emitIdle) {
+            onFpsUpdated(0)
+            onStateChanged(StreamState.IDLE, null)
+        }
+    }
+
+    private fun emitState(handle: SessionHandle, state: StreamState, message: String? = null) {
+        if (handle.running.get() && generation.get() == handle.id) {
+            onStateChanged(state, message)
+        }
+    }
+
+    private fun emitVideoSize(handle: SessionHandle, width: Int, height: Int) {
+        if (handle.running.get() && generation.get() == handle.id && width > 0 && height > 0) {
+            onVideoSizeChanged(width, height)
+        }
+    }
+
+    private fun emitFps(handle: SessionHandle, fps: Int) {
+        if (handle.running.get() && generation.get() == handle.id) {
+            onFpsUpdated(fps)
+        }
+    }
+
+    private fun runLoop(handle: SessionHandle, endpoint: RtspEndpoint, surface: Surface) {
+        var attempt = 0
+        val backoffs = longArrayOf(1500L, 3000L, 5000L)
+
+        while (handle.running.get() && generation.get() == handle.id) {
+            if (!surface.isValid) {
+                emitState(handle, StreamState.IDLE, null)
+                return
+            }
+
+            if (attempt == 0) {
+                emitState(handle, StreamState.CONNECTING, "Connecting to ${endpoint.host}:${endpoint.port}${endpoint.path}")
+            }
+
+            var codec: MediaCodec? = null
+            var socket: Socket? = null
+            var hadLiveFrames = false
+
+            try {
+                Log.i(TAG, "Connecting to ${endpoint.requestUri} (attempt ${attempt + 1})")
+                socket = Socket()
+                handle.socket = socket
+                socket.tcpNoDelay = true
+                socket.receiveBufferSize = 256 * 1024
+                socket.connect(InetSocketAddress(endpoint.host, endpoint.port), CONNECT_TIMEOUT_MS)
+                socket.soTimeout = READ_TIMEOUT_MS
+
+                val input = BufferedInputStream(socket.getInputStream(), 64 * 1024)
+                val output = socket.getOutputStream()
+
+                var cseq = 1
+                var realm: String? = null
+                var nonce: String? = null
+
+                // 1. DESCRIBE (with Digest auth challenge handling)
+                var descUri = endpoint.requestUri
+                sendRtspRequest(
+                    output = output,
+                    method = "DESCRIBE",
+                    uri = descUri,
+                    cseq = cseq++,
+                    headers = mapOf("Accept" to "application/sdp")
+                )
+                var descResp = readRtspResponse(input)
+                Log.i(TAG, "DESCRIBE -> ${descResp.statusLine}")
+
+                if (descResp.statusCode == 401) {
+                    val authParams = parseDigestChallenge(descResp.headers["www-authenticate"])
+                    realm = authParams.first
+                    nonce = authParams.second
+                    if (realm == null || nonce == null) {
+                        throw IOException("Unsupported auth challenge: ${descResp.headers["www-authenticate"]}")
+                    }
+                    val auth = buildDigestAuth(endpoint.user, endpoint.password, realm, nonce, "DESCRIBE", descUri)
+                    sendRtspRequest(
+                        output = output,
+                        method = "DESCRIBE",
+                        uri = descUri,
+                        cseq = cseq++,
+                        headers = mapOf(
+                            "Accept" to "application/sdp",
+                            "Authorization" to auth
+                        )
+                    )
+                    descResp = readRtspResponse(input)
+                    Log.i(TAG, "DESCRIBE (auth) -> ${descResp.statusLine}")
+                }
+
+                if (descResp.statusCode !in 200..299) {
+                    throw IOException("DESCRIBE failed: ${descResp.statusLine}")
+                }
+
+                val sdpText = descResp.body.toString(StandardCharsets.UTF_8)
+                val videoInfo = parseSdpVideo(sdpText, descUri)
+                Log.i(TAG, "SDP video: mime=${videoInfo.mimeType}, control=${videoInfo.controlUri}")
+
+                // 2. SETUP TCP interleaved (accept response even if server omits "/TCP" in Transport)
+                val setupHeaders = mutableMapOf(
+                    "Transport" to "RTP/AVP/TCP;unicast;interleaved=0-1"
+                )
+                if (realm != null && nonce != null) {
+                    setupHeaders["Authorization"] = buildDigestAuth(
+                        endpoint.user, endpoint.password, realm, nonce, "SETUP", videoInfo.controlUri
+                    )
+                }
+                sendRtspRequest(output, "SETUP", videoInfo.controlUri, cseq++, setupHeaders)
+                var setupResp = readRtspResponse(input)
+                Log.i(TAG, "SETUP -> ${setupResp.statusLine} | Transport=${setupResp.headers["transport"]}")
+
+                if (setupResp.statusCode == 401) {
+                    val authParams = parseDigestChallenge(setupResp.headers["www-authenticate"])
+                    realm = authParams.first ?: realm
+                    nonce = authParams.second ?: nonce
+                    if (realm != null && nonce != null) {
+                        setupHeaders["Authorization"] = buildDigestAuth(
+                            endpoint.user, endpoint.password, realm, nonce, "SETUP", videoInfo.controlUri
+                        )
+                        sendRtspRequest(output, "SETUP", videoInfo.controlUri, cseq++, setupHeaders)
+                        setupResp = readRtspResponse(input)
+                        Log.i(TAG, "SETUP (auth) -> ${setupResp.statusLine} | Transport=${setupResp.headers["transport"]}")
+                    }
+                }
+
+                if (setupResp.statusCode !in 200..299) {
+                    throw IOException("SETUP failed: ${setupResp.statusLine}")
+                }
+
+                val sessionHeader = setupResp.headers["session"]
+                    ?: throw IOException("SETUP response missing Session header")
+                val sessionId = sessionHeader.substringBefore(';').trim()
+                if (sessionId.isEmpty()) {
+                    throw IOException("Empty RTSP Session ID")
+                }
+
+                // 3. PLAY
+                val playHeaders = mutableMapOf(
+                    "Session" to sessionId,
+                    "Range" to "npt=0.000-"
+                )
+                if (realm != null && nonce != null) {
+                    playHeaders["Authorization"] = buildDigestAuth(
+                        endpoint.user, endpoint.password, realm, nonce, "PLAY", descUri
+                    )
+                }
+                sendRtspRequest(output, "PLAY", descUri, cseq++, playHeaders)
+                Log.i(TAG, "PLAY sent (session=$sessionId)")
+
+                // 4. Read interleaved RTP stream and decode directly via MediaCodec
+                val isHevc = videoInfo.mimeType == MediaFormat.MIMETYPE_VIDEO_HEVC
+                val decoderState = DecoderState(
+                    handle = handle,
+                    surface = surface,
+                    mimeType = videoInfo.mimeType,
+                    isHevc = isHevc,
+                    onFirstFrame = {
+                        hadLiveFrames = true
+                        attempt = 0
+                        emitState(handle, StreamState.LIVE, null)
+                    },
+                    onSize = { w, h -> emitVideoSize(handle, w, h) },
+                    onFps = { fps -> emitFps(handle, fps) }
+                )
+
+                // Seed parameter sets from SDP if provided
+                videoInfo.vps?.let { decoderState.onNal(it, 0L) }
+                videoInfo.sps?.let { decoderState.onNal(it, 0L) }
+                videoInfo.pps?.let { decoderState.onNal(it, 0L) }
+
+                val fuBuffer = ByteArrayOutputStream(64 * 1024)
+                var fuActive = false
+                var lastKeepAliveMs = SystemClock.elapsedRealtime()
+                var baseRtpTs: Long = -1L
+                var lastRtpTs: Long = 0L
+                var wrappedPtsUs: Long = 0L
+                var rtpPackets = 0L
+
+                while (handle.running.get() && generation.get() == handle.id) {
+                    val nowMs = SystemClock.elapsedRealtime()
+                    if (nowMs - lastKeepAliveMs >= KEEP_ALIVE_INTERVAL_MS) {
+                        val optHeaders = mutableMapOf("Session" to sessionId)
+                        if (realm != null && nonce != null) {
+                            optHeaders["Authorization"] = buildDigestAuth(
+                                endpoint.user, endpoint.password, realm, nonce, "OPTIONS", descUri
+                            )
+                        }
+                        sendRtspRequest(output, "OPTIONS", descUri, cseq++, optHeaders)
+                        lastKeepAliveMs = nowMs
+                    }
+
+                    val firstByte = input.read()
+                    if (firstByte == -1) {
+                        throw EOFException("RTSP stream ended by camera")
+                    }
+
+                    when (firstByte) {
+                        '$'.code -> {
+                            val ch = readByteExact(input)
+                            val lenHi = readByteExact(input)
+                            val lenLo = readByteExact(input)
+                            val packetLen = (lenHi shl 8) or lenLo
+                            val packet = readExact(input, packetLen)
+
+                            if (ch != 0 || packetLen < 12) continue
+                            rtpPackets++
+
+                            val b0 = packet[0].toInt() and 0xFF
+                            val hasPadding = (b0 and 0x20) != 0
+                            val hasExt = (b0 and 0x10) != 0
+                            val csrcCount = b0 and 0x0F
+
+                            var offset = 12 + csrcCount * 4
+                            if (offset > packetLen) continue
+                            if (hasExt) {
+                                if (offset + 4 > packetLen) continue
+                                val extWords = ((packet[offset + 2].toInt() and 0xFF) shl 8) or
+                                    (packet[offset + 3].toInt() and 0xFF)
+                                offset += 4 + extWords * 4
+                            }
+
+                            var endOffset = packetLen
+                            if (hasPadding) {
+                                val padLen = packet[packetLen - 1].toInt() and 0xFF
+                                if (padLen in 1..(endOffset - offset)) {
+                                    endOffset -= padLen
+                                }
+                            }
+                            if (endOffset - offset < 2) continue
+
+                            val rtpTs = ((packet[4].toLong() and 0xFF) shl 24) or
+                                ((packet[5].toLong() and 0xFF) shl 16) or
+                                ((packet[6].toLong() and 0xFF) shl 8) or
+                                (packet[7].toLong() and 0xFF)
+                            val ptsUs = if (baseRtpTs < 0L) {
+                                baseRtpTs = rtpTs
+                                lastRtpTs = rtpTs
+                                0L
+                            } else {
+                                var delta = rtpTs - lastRtpTs
+                                if (delta < -0x8000_0000L) delta += 0x1_0000_0000L
+                                if (delta > 0) {
+                                    wrappedPtsUs += (delta * 1_000_000L) / 90_000L
+                                    lastRtpTs = rtpTs
+                                }
+                                wrappedPtsUs
+                            }
+
+                            if (isHevc) {
+                                val p0 = packet[offset].toInt() and 0xFF
+                                val p1 = packet[offset + 1].toInt() and 0xFF
+                                val nalType = (p0 shr 1) and 0x3F
+                                when (nalType) {
+                                    48 -> { // AP (Aggregation Packet)
+                                        var p = offset + 2
+                                        while (p + 2 <= endOffset) {
+                                            val nLen = ((packet[p].toInt() and 0xFF) shl 8) or
+                                                (packet[p + 1].toInt() and 0xFF)
+                                            p += 2
+                                            if (nLen > 0 && p + nLen <= endOffset) {
+                                                val nal = packet.copyOfRange(p, p + nLen)
+                                                decoderState.onNal(nal, ptsUs)
+                                            }
+                                            p += nLen
+                                        }
+                                    }
+                                    49 -> { // FU (Fragmentation Unit)
+                                        if (endOffset - offset < 3) continue
+                                        val fuHdr = packet[offset + 2].toInt() and 0xFF
+                                        val isStart = (fuHdr and 0x80) != 0
+                                        val isEnd = (fuHdr and 0x40) != 0
+                                        val fuType = fuHdr and 0x3F
+                                        if (isStart) {
+                                            fuBuffer.reset()
+                                            val reconstructed0 = (p0 and 0x81) or (fuType shl 1)
+                                            fuBuffer.write(reconstructed0)
+                                            fuBuffer.write(p1)
+                                            fuBuffer.write(packet, offset + 3, endOffset - offset - 3)
+                                            fuActive = true
+                                        } else if (fuActive) {
+                                            fuBuffer.write(packet, offset + 3, endOffset - offset - 3)
+                                        }
+                                        if (isEnd && fuActive) {
+                                            val nal = fuBuffer.toByteArray()
+                                            fuBuffer.reset()
+                                            fuActive = false
+                                            decoderState.onNal(nal, ptsUs)
+                                        }
+                                    }
+                                    else -> {
+                                        val nal = packet.copyOfRange(offset, endOffset)
+                                        decoderState.onNal(nal, ptsUs)
+                                    }
+                                }
+                            } else {
+                                // Basic H.264 depacketization (RFC 6184)
+                                val p0 = packet[offset].toInt() and 0xFF
+                                val nalType = p0 and 0x1F
+                                when (nalType) {
+                                    24 -> { // STAP-A
+                                        var p = offset + 1
+                                        while (p + 2 <= endOffset) {
+                                            val nLen = ((packet[p].toInt() and 0xFF) shl 8) or
+                                                (packet[p + 1].toInt() and 0xFF)
+                                            p += 2
+                                            if (nLen > 0 && p + nLen <= endOffset) {
+                                                val nal = packet.copyOfRange(p, p + nLen)
+                                                decoderState.onNal(nal, ptsUs)
+                                            }
+                                            p += nLen
+                                        }
+                                    }
+                                    28 -> { // FU-A
+                                        if (endOffset - offset < 2) continue
+                                        val fuHdr = packet[offset + 1].toInt() and 0xFF
+                                        val isStart = (fuHdr and 0x80) != 0
+                                        val isEnd = (fuHdr and 0x40) != 0
+                                        val fuType = fuHdr and 0x1F
+                                        if (isStart) {
+                                            fuBuffer.reset()
+                                            fuBuffer.write((p0 and 0xE0) or fuType)
+                                            fuBuffer.write(packet, offset + 2, endOffset - offset - 2)
+                                            fuActive = true
+                                        } else if (fuActive) {
+                                            fuBuffer.write(packet, offset + 2, endOffset - offset - 2)
+                                        }
+                                        if (isEnd && fuActive) {
+                                            val nal = fuBuffer.toByteArray()
+                                            fuBuffer.reset()
+                                            fuActive = false
+                                            decoderState.onNal(nal, ptsUs)
+                                        }
+                                    }
+                                    else -> {
+                                        val nal = packet.copyOfRange(offset, endOffset)
+                                        decoderState.onNal(nal, ptsUs)
+                                    }
+                                }
+                            }
+                        }
+
+                        'R'.code -> {
+                            val resp = readRtspResponseAfterFirstByte(input, 'R'.code)
+                            if (resp.statusLine.startsWith("RTSP/")) {
+                                Log.d(TAG, "RTSP inline response: ${resp.statusLine}")
+                                if (resp.statusCode >= 400 && rtpPackets == 0L) {
+                                    throw IOException("PLAY failed: ${resp.statusLine}")
+                                }
+                            }
+                        }
+
+                        else -> {
+                            // Ignore stray bytes while resyncing to next '$' or 'R'
+                        }
+                    }
+
+                    codec = decoderState.codec
+                }
+
+                decoderState.release()
+            } catch (e: Exception) {
+                if (!handle.running.get() || generation.get() != handle.id) {
+                    Log.i(TAG, "Stream stopped cleanly")
+                } else {
+                    attempt++
+                    val errMsg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+                    Log.w(TAG, "Stream error (attempt $attempt, hadLive=$hadLiveFrames): $errMsg", e)
+                    emitFps(handle, 0)
+                    emitState(handle, StreamState.RECONNECTING, "Reconnecting #$attempt: $errMsg")
+                }
+            } finally {
+                try {
+                    codec?.stop()
+                } catch (_: Exception) {
+                }
+                try {
+                    codec?.release()
+                } catch (_: Exception) {
+                }
+                try {
+                    socket?.close()
+                } catch (_: Exception) {
+                }
+                if (handle.socket === socket) {
+                    handle.socket = null
+                }
+            }
+
+            if (handle.running.get() && generation.get() == handle.id) {
+                val delayMs = backoffs[minOf(attempt - 1, backoffs.size - 1).coerceAtLeast(0)]
+                try {
+                    Thread.sleep(delayMs)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }
+    }
+
+    private class DecoderState(
+        private val handle: SessionHandle,
+        private val surface: Surface,
+        private val mimeType: String,
+        private val isHevc: Boolean,
+        private val onFirstFrame: () -> Unit,
+        private val onSize: (Int, Int) -> Unit,
+        private val onFps: (Int) -> Unit
+    ) {
+        var codec: MediaCodec? = null
+            private set
+
+        private var vps: ByteArray? = null
+        private var sps: ByteArray? = null
+        private var pps: ByteArray? = null
+        private var waitingForKeyframe = true
+        private var firstFrameReported = false
+        private val bufferInfo = MediaCodec.BufferInfo()
+        private var frameCount = 0
+        private var fpsWindowStartMs = SystemClock.elapsedRealtime()
+
+        fun onNal(nal: ByteArray, ptsUs: Long) {
+            if (nal.isEmpty()) return
+
+            if (isHevc) {
+                val nalType = (nal[0].toInt() and 0xFF shr 1) and 0x3F
+                when (nalType) {
+                    32 -> {
+                        vps = nal
+                        maybeInitCodec()
+                    }
+                    33 -> {
+                        sps = nal
+                        maybeInitCodec()
+                    }
+                    34 -> {
+                        pps = nal
+                        maybeInitCodec()
+                    }
+                }
+
+                val dec = codec ?: return
+                if (waitingForKeyframe) {
+                    if (nalType in 19..21) { // IDR_W_RADL, IDR_N_LP, CRA_NUT
+                        waitingForKeyframe = false
+                        Log.i(TAG, "Got HEVC keyframe (type=$nalType), starting render")
+                    } else if (nalType !in 32..34) {
+                        return
+                    }
+                }
+
+                val flags = if (nalType in 32..34) {
+                    MediaCodec.BUFFER_FLAG_CODEC_CONFIG
+                } else if (nalType in 19..21) {
+                    MediaCodec.BUFFER_FLAG_KEY_FRAME
+                } else {
+                    0
+                }
+                feedDecoder(dec, nal, ptsUs, flags)
+            } else {
+                val nalType = nal[0].toInt() and 0x1F
+                when (nalType) {
+                    7 -> {
+                        sps = nal
+                        maybeInitCodec()
+                    }
+                    8 -> {
+                        pps = nal
+                        maybeInitCodec()
+                    }
+                }
+
+                val dec = codec ?: return
+                if (waitingForKeyframe) {
+                    if (nalType == 5) { // IDR
+                        waitingForKeyframe = false
+                        Log.i(TAG, "Got H264 keyframe, starting render")
+                    } else if (nalType != 7 && nalType != 8) {
+                        return
+                    }
+                }
+
+                val flags = when (nalType) {
+                    7, 8 -> MediaCodec.BUFFER_FLAG_CODEC_CONFIG
+                    5 -> MediaCodec.BUFFER_FLAG_KEY_FRAME
+                    else -> 0
+                }
+                feedDecoder(dec, nal, ptsUs, flags)
+            }
+        }
+
+        private fun maybeInitCodec() {
+            if (codec != null || !surface.isValid) return
+            val s = sps ?: return
+            val p = pps ?: return
+            val csd = ByteArrayOutputStream()
+            if (isHevc) {
+                val v = vps ?: return
+                csd.write(START_CODE)
+                csd.write(v)
+            }
+            csd.write(START_CODE)
+            csd.write(s)
+            csd.write(START_CODE)
+            csd.write(p)
+
+            val format = MediaFormat.createVideoFormat(mimeType, DEFAULT_WIDTH, DEFAULT_HEIGHT)
+            format.setByteBuffer("csd-0", ByteBuffer.wrap(csd.toByteArray()))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                try {
+                    format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                } catch (_: Exception) {
+                }
+            }
+
+            val dec = MediaCodec.createDecoderByType(mimeType)
+            dec.configure(format, surface, null, 0)
+            dec.start()
+            codec = dec
+            Log.i(TAG, "MediaCodec started for $mimeType (csd=${csd.size()} bytes)")
+        }
+
+        private fun feedDecoder(dec: MediaCodec, nal: ByteArray, ptsUs: Long, flags: Int) {
+            drainOutputs(dec)
+
+            var inputIndex = dec.dequeueInputBuffer(10_000L)
+            if (inputIndex < 0) {
+                drainOutputs(dec)
+                inputIndex = dec.dequeueInputBuffer(10_000L)
+            }
+            if (inputIndex >= 0) {
+                val buf = dec.getInputBuffer(inputIndex) ?: return
+                buf.clear()
+                val needed = START_CODE.size + nal.size
+                if (buf.capacity() < needed) {
+                    Log.w(TAG, "NAL larger than input buffer (${needed} > ${buf.capacity()}), dropping")
+                    dec.queueInputBuffer(inputIndex, 0, 0, ptsUs, 0)
+                    return
+                }
+                buf.put(START_CODE)
+                buf.put(nal)
+                dec.queueInputBuffer(inputIndex, 0, needed, ptsUs, flags)
+            } else {
+                Log.w(TAG, "Dropped NAL: no MediaCodec input buffer available")
+            }
+
+            drainOutputs(dec)
+        }
+
+        private fun drainOutputs(dec: MediaCodec) {
+            while (handle.running.get()) {
+                val outIndex = dec.dequeueOutputBuffer(bufferInfo, 0L)
+                when {
+                    outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> return
+                    outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val fmt = dec.outputFormat
+                        val width = readFormatWidth(fmt)
+                        val height = readFormatHeight(fmt)
+                        Log.i(TAG, "MediaCodec output format changed: ${width}x${height}")
+                        if (width > 0 && height > 0) {
+                            onSize(width, height)
+                        }
+                    }
+                    outIndex >= 0 -> {
+                        val render = surface.isValid && bufferInfo.size > 0
+                        dec.releaseOutputBuffer(outIndex, render)
+                        if (render) {
+                            if (!firstFrameReported) {
+                                firstFrameReported = true
+                                onFirstFrame()
+                            }
+                            frameCount++
+                            val now = SystemClock.elapsedRealtime()
+                            val elapsed = now - fpsWindowStartMs
+                            if (elapsed >= 1000L) {
+                                val fps = ((frameCount * 1000L) / elapsed).toInt()
+                                onFps(fps)
+                                frameCount = 0
+                                fpsWindowStartMs = now
+                            }
+                        }
+                    }
+                    else -> return
+                }
+            }
+        }
+
+        fun release() {
+            try {
+                codec?.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                codec?.release()
+            } catch (_: Exception) {
+            }
+            codec = null
+        }
+
+        private fun readFormatWidth(fmt: MediaFormat): Int {
+            return if (
+                fmt.containsKey("crop-left") &&
+                fmt.containsKey("crop-right")
+            ) {
+                fmt.getInteger("crop-right") - fmt.getInteger("crop-left") + 1
+            } else if (fmt.containsKey(MediaFormat.KEY_WIDTH)) {
+                fmt.getInteger(MediaFormat.KEY_WIDTH)
+            } else {
+                0
+            }
+        }
+
+        private fun readFormatHeight(fmt: MediaFormat): Int {
+            return if (
+                fmt.containsKey("crop-top") &&
+                fmt.containsKey("crop-bottom")
+            ) {
+                fmt.getInteger("crop-bottom") - fmt.getInteger("crop-top") + 1
+            } else if (fmt.containsKey(MediaFormat.KEY_HEIGHT)) {
+                fmt.getInteger(MediaFormat.KEY_HEIGHT)
+            } else {
+                0
+            }
+        }
+    }
+
+    companion object {
+        private const val TAG = "HomeCamRtsp"
+        private const val CONNECT_TIMEOUT_MS = 6000
+        private const val READ_TIMEOUT_MS = 8000
+        private const val KEEP_ALIVE_INTERVAL_MS = 25_000L
+        private const val DEFAULT_WIDTH = 1920
+        private const val DEFAULT_HEIGHT = 1080
+        private val START_CODE = byteArrayOf(0, 0, 0, 1)
+        private val REALM_PATTERN = Pattern.compile("realm=\"([^\"]+)\"", Pattern.CASE_INSENSITIVE)
+        private val NONCE_PATTERN = Pattern.compile("nonce=\"([^\"]+)\"", Pattern.CASE_INSENSITIVE)
+
+        private fun parseRtspUrl(raw: String): RtspEndpoint {
+            if (!raw.startsWith("rtsp://", ignoreCase = true)) {
+                throw IllegalArgumentException("URL must start with rtsp://")
+            }
+            val withoutScheme = raw.substring(7)
+            val slashIdx = withoutScheme.indexOf('/')
+            val authority = if (slashIdx >= 0) withoutScheme.substring(0, slashIdx) else withoutScheme
+            val path = if (slashIdx >= 0) withoutScheme.substring(slashIdx) else "/"
+
+            val atIdx = authority.lastIndexOf('@')
+            val hostPort: String
+            var user = ""
+            var pass = ""
+            if (atIdx >= 0) {
+                val userInfo = authority.substring(0, atIdx)
+                hostPort = authority.substring(atIdx + 1)
+                val colonIdx = userInfo.indexOf(':')
+                if (colonIdx >= 0) {
+                    user = urlDecode(userInfo.substring(0, colonIdx))
+                    pass = urlDecode(userInfo.substring(colonIdx + 1))
+                } else {
+                    user = urlDecode(userInfo)
+                }
+            } else {
+                hostPort = authority
+            }
+
+            if (hostPort.isBlank()) {
+                throw IllegalArgumentException("Missing host")
+            }
+
+            val portColon = hostPort.lastIndexOf(':')
+            val host: String
+            val port: Int
+            if (portColon > 0 && !hostPort.contains(']')) {
+                host = hostPort.substring(0, portColon)
+                port = hostPort.substring(portColon + 1).toIntOrNull()
+                    ?: throw IllegalArgumentException("Invalid port")
+            } else {
+                host = hostPort
+                port = 554
+            }
+
+            return RtspEndpoint(
+                host = host,
+                port = port,
+                path = if (path.startsWith('/')) path else "/$path",
+                user = user,
+                password = pass
+            )
+        }
+
+        private fun urlDecode(value: String): String {
+            return try {
+                URLDecoder.decode(value.replace("+", "%2B"), "UTF-8")
+            } catch (_: Exception) {
+                value
+            }
+        }
+
+        private fun md5Hex(value: String): String {
+            val digest = MessageDigest.getInstance("MD5").digest(value.toByteArray(StandardCharsets.UTF_8))
+            val sb = StringBuilder(digest.size * 2)
+            for (b in digest) {
+                val v = b.toInt() and 0xFF
+                sb.append(HEX_CHARS[v ushr 4])
+                sb.append(HEX_CHARS[v and 0x0F])
+            }
+            return sb.toString()
+        }
+
+        private val HEX_CHARS = "0123456789abcdef".toCharArray()
+
+        private fun parseDigestChallenge(header: String?): Pair<String?, String?> {
+            if (header.isNullOrBlank()) return null to null
+            val realmMatcher = REALM_PATTERN.matcher(header)
+            val nonceMatcher = NONCE_PATTERN.matcher(header)
+            val realm = if (realmMatcher.find()) realmMatcher.group(1) else null
+            val nonce = if (nonceMatcher.find()) nonceMatcher.group(1) else null
+            return realm to nonce
+        }
+
+        private fun buildDigestAuth(
+            user: String,
+            password: String,
+            realm: String,
+            nonce: String,
+            method: String,
+            uri: String
+        ): String {
+            val ha1 = md5Hex("$user:$realm:$password")
+            val ha2 = md5Hex("$method:$uri")
+            val response = md5Hex("$ha1:$nonce:$ha2")
+            return "Digest username=\"$user\", realm=\"$realm\", nonce=\"$nonce\", uri=\"$uri\", response=\"$response\""
+        }
+
+        private fun sendRtspRequest(
+            output: OutputStream,
+            method: String,
+            uri: String,
+            cseq: Int,
+            headers: Map<String, String> = emptyMap()
+        ) {
+            val sb = StringBuilder()
+            sb.append(method).append(' ').append(uri).append(" RTSP/1.0\r\n")
+            sb.append("CSeq: ").append(cseq).append("\r\n")
+            sb.append("User-Agent: HomeCamAndroid/1.0\r\n")
+            for ((k, v) in headers) {
+                sb.append(k).append(": ").append(v).append("\r\n")
+            }
+            sb.append("\r\n")
+            output.write(sb.toString().toByteArray(StandardCharsets.UTF_8))
+            output.flush()
+        }
+
+        private fun readRtspResponse(input: BufferedInputStream): RtspResponse {
+            val first = readByteExact(input)
+            return readRtspResponseAfterFirstByte(input, first)
+        }
+
+        private fun readRtspResponseAfterFirstByte(input: BufferedInputStream, firstByte: Int): RtspResponse {
+            val headerBytes = ByteArrayOutputStream(512)
+            headerBytes.write(firstByte)
+            var matched = 0
+            while (headerBytes.size() < 16_384) {
+                val b = readByteExact(input)
+                headerBytes.write(b)
+                matched = when {
+                    matched == 0 && b == '\r'.code -> 1
+                    matched == 1 && b == '\n'.code -> 2
+                    matched == 2 && b == '\r'.code -> 3
+                    matched == 3 && b == '\n'.code -> 4
+                    b == '\r'.code -> 1
+                    else -> 0
+                }
+                if (matched == 4) break
+            }
+
+            val headerText = headerBytes.toString(StandardCharsets.UTF_8.name())
+            val lines = headerText.split("\r\n")
+            val statusLine = lines.firstOrNull().orEmpty().trim()
+            val statusCode = statusLine.split(' ').getOrNull(1)?.toIntOrNull() ?: 0
+            val headers = HashMap<String, String>()
+            for (i in 1 until lines.size) {
+                val line = lines[i]
+                val colon = line.indexOf(':')
+                if (colon > 0) {
+                    val key = line.substring(0, colon).trim().lowercase(Locale.ROOT)
+                    val value = line.substring(colon + 1).trim()
+                    headers[key] = value
+                }
+            }
+
+            val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
+            val body = if (contentLength in 1..65_536) readExact(input, contentLength) else ByteArray(0)
+            return RtspResponse(statusLine, statusCode, headers, body)
+        }
+
+        private fun parseSdpVideo(sdp: String, baseUri: String): SdpVideoInfo {
+            var inVideo = false
+            var mimeType = MediaFormat.MIMETYPE_VIDEO_HEVC
+            var control: String? = null
+            var vps: ByteArray? = null
+            var sps: ByteArray? = null
+            var pps: ByteArray? = null
+
+            for (rawLine in sdp.lines()) {
+                val line = rawLine.trim()
+                when {
+                    line.startsWith("m=video") -> inVideo = true
+                    line.startsWith("m=") -> inVideo = false
+                    inVideo && line.startsWith("a=rtpmap:") -> {
+                        val upper = line.uppercase(Locale.ROOT)
+                        if (upper.contains("H265/") || upper.contains("HEVC/")) {
+                            mimeType = MediaFormat.MIMETYPE_VIDEO_HEVC
+                        } else if (upper.contains("H264/") || upper.contains("AVC/")) {
+                            mimeType = MediaFormat.MIMETYPE_VIDEO_AVC
+                        }
+                    }
+                    inVideo && line.startsWith("a=control:") -> {
+                        control = line.substringAfter("a=control:").trim()
+                    }
+                    inVideo && line.startsWith("a=fmtp:") -> {
+                        val lower = line
+                        if (mimeType == MediaFormat.MIMETYPE_VIDEO_HEVC) {
+                            vps = extractSdpBase64Param(lower, "sprop-vps=")
+                            sps = extractSdpBase64Param(lower, "sprop-sps=")
+                            pps = extractSdpBase64Param(lower, "sprop-pps=")
+                        } else {
+                            val pair = extractSdpBase64ParamRaw(lower, "sprop-parameter-sets=")
+                            if (pair != null) {
+                                val parts = pair.split(',')
+                                if (parts.isNotEmpty()) sps = safeBase64Decode(parts[0])
+                                if (parts.size > 1) pps = safeBase64Decode(parts[1])
+                            }
+                        }
+                    }
+                }
+            }
+
+            val resolvedControl = when {
+                control.isNullOrBlank() || control == "*" -> "$baseUri/track1"
+                control.startsWith("rtsp://", ignoreCase = true) -> control
+                else -> "${baseUri.trimEnd('/')}/${control.trimStart('/')}"
+            }
+
+            return SdpVideoInfo(
+                mimeType = mimeType,
+                controlUri = resolvedControl,
+                sps = sps,
+                pps = pps,
+                vps = vps
+            )
+        }
+
+        private fun extractSdpBase64Param(fmtp: String, key: String): ByteArray? {
+            return extractSdpBase64ParamRaw(fmtp, key)?.let { safeBase64Decode(it) }
+        }
+
+        private fun extractSdpBase64ParamRaw(fmtp: String, key: String): String? {
+            val idx = fmtp.indexOf(key, ignoreCase = true)
+            if (idx < 0) return null
+            val start = idx + key.length
+            val end = fmtp.indexOf(';', start)
+            return (if (end >= 0) fmtp.substring(start, end) else fmtp.substring(start)).trim()
+        }
+
+        private fun safeBase64Decode(b64: String): ByteArray? {
+            return try {
+                android.util.Base64.decode(b64.trim(), android.util.Base64.DEFAULT)
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        private fun readByteExact(input: BufferedInputStream): Int {
+            val b = input.read()
+            if (b == -1) throw EOFException("Unexpected end of RTSP stream")
+            return b
+        }
+
+        private fun readExact(input: BufferedInputStream, count: Int): ByteArray {
+            val out = ByteArray(count)
+            var offset = 0
+            while (offset < count) {
+                val read = input.read(out, offset, count - offset)
+                if (read == -1) throw EOFException("Unexpected EOF while reading $count bytes")
+                offset += read
+            }
+            return out
+        }
+    }
+}
