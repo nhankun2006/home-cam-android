@@ -122,6 +122,9 @@ class MainActivity : ComponentActivity() {
     private var onvifPort by mutableIntStateOf(5000)
     private var currentCam by mutableIntStateOf(1)
     private var userWantsPlaying by mutableStateOf(true)
+    private var audioEnabled by mutableStateOf(true)
+    private var hasAudioTrack by mutableStateOf(false)
+    private var audioCodecLabel by mutableStateOf<String?>(null)
     private var isFullscreen by mutableStateOf(false)
     private var showControls by mutableStateOf(true)
     private var activePanel by mutableStateOf(ActivePanel.NONE)
@@ -162,6 +165,7 @@ class MainActivity : ComponentActivity() {
         rtspBase = prefs.getString("rtsp_base", BuildConfig.DEFAULT_RTSP_BASE).orEmpty()
         onvifPort = prefs.getInt("onvif_port", 5000).coerceIn(1, 65535)
         currentCam = prefs.getInt("cam_index", 1).coerceIn(1, 2)
+        audioEnabled = prefs.getBoolean("audio_enabled", true)
         if (rtspBase.isBlank()) {
             activePanel = ActivePanel.SETTINGS
             userWantsPlaying = false
@@ -190,8 +194,15 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread {
                     fps = newFps
                 }
+            },
+            onAudioTrackChanged = { available, label ->
+                runOnUiThread {
+                    hasAudioTrack = available
+                    audioCodecLabel = label
+                }
             }
         )
+        rtspPlayer.setAudioEnabled(audioEnabled)
 
         connectOnvif()
 
@@ -222,6 +233,9 @@ class MainActivity : ComponentActivity() {
                     onvifPort = onvifPort,
                     currentCam = currentCam,
                     isPlaying = userWantsPlaying,
+                    audioEnabled = audioEnabled,
+                    hasAudioTrack = hasAudioTrack,
+                    audioCodecLabel = audioCodecLabel,
                     isRecording = isRecording,
                     recordStartedAtMs = recordStartedAtMs,
                     isFullscreen = isFullscreen,
@@ -274,6 +288,11 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onToggleRecord = { toggleRecording() },
+                    onToggleAudio = {
+                        audioEnabled = !audioEnabled
+                        rtspPlayer.setAudioEnabled(audioEnabled)
+                        savePrefs()
+                    },
                     onSaveSettings = { newBase, newPort ->
                         rtspBase = newBase.trim()
                         onvifPort = newPort.coerceIn(1, 65535)
@@ -405,6 +424,7 @@ class MainActivity : ComponentActivity() {
             .putString("rtsp_base", rtspBase.trim())
             .putInt("onvif_port", onvifPort)
             .putInt("cam_index", currentCam)
+            .putBoolean("audio_enabled", audioEnabled)
             .apply()
     }
 
@@ -797,6 +817,9 @@ private fun HomeCamScreen(
     onvifPort: Int,
     currentCam: Int,
     isPlaying: Boolean,
+    audioEnabled: Boolean,
+    hasAudioTrack: Boolean,
+    audioCodecLabel: String?,
     isRecording: Boolean,
     recordStartedAtMs: Long,
     isFullscreen: Boolean,
@@ -823,6 +846,7 @@ private fun HomeCamScreen(
     onCamSelected: (Int) -> Unit,
     onTogglePlay: () -> Unit,
     onToggleRecord: () -> Unit,
+    onToggleAudio: () -> Unit,
     onSaveSettings: (String, Int) -> Unit,
     onPtzMove: (Float, Float, Float) -> Unit,
     onPtzStop: () -> Unit,
@@ -986,8 +1010,14 @@ private fun HomeCamScreen(
                             )
                         }
                         if (!isPlaybackMode && streamState == StreamState.LIVE) {
+                            val audioSuffix = when {
+                                !hasAudioTrack -> "No audio"
+                                !audioEnabled -> "Muted"
+                                !audioCodecLabel.isNullOrBlank() -> audioCodecLabel
+                                else -> "Audio"
+                            }
                             Text(
-                                text = "${videoWidth}×${videoHeight} • ${fps} fps",
+                                text = "${videoWidth}×${videoHeight} • ${fps} fps • $audioSuffix",
                                 color = Color(0xFFB8C0CC),
                                 fontSize = 11.sp
                             )
@@ -1207,6 +1237,15 @@ private fun HomeCamScreen(
                     ) {
                         CamButton("Cam 1", currentCam == 1, { onCamSelected(1) }, Modifier.weight(1f))
                         CamButton("Cam 2", currentCam == 2, { onCamSelected(2) }, Modifier.weight(1f))
+                        ActionBoxButton(
+                            label = if (audioEnabled) "Mute" else "Sound",
+                            color = when {
+                                !hasAudioTrack && streamState == StreamState.LIVE -> Color(0xFF2B323D)
+                                audioEnabled -> Color(0xFF26A69A)
+                                else -> Color(0xFF2B323D)
+                            },
+                            onClick = onToggleAudio
+                        )
                         ActionBoxButton(
                             label = if (isRecording) "Stop REC" else "REC",
                             color = if (isRecording) Color(0xFFD32F2F) else Color(0xFF4A2525),

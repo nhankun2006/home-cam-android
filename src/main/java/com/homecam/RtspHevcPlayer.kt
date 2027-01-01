@@ -1,5 +1,8 @@
 package com.homecam
 
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.media.MediaMuxer
@@ -58,10 +61,24 @@ private data class SdpVideoInfo(
     val vps: ByteArray? = null
 )
 
+private data class SdpAudioInfo(
+    val encoding: String, // "PCMA" or "PCMU"
+    val payloadType: Int,
+    val sampleRate: Int,
+    val channels: Int,
+    val controlUri: String
+)
+
+private data class SdpMediaInfo(
+    val video: SdpVideoInfo,
+    val audio: SdpAudioInfo?
+)
+
 class RtspHevcPlayer(
     private val onStateChanged: (StreamState, String?) -> Unit,
     private val onVideoSizeChanged: (Int, Int) -> Unit,
-    private val onFpsUpdated: (Int) -> Unit
+    private val onFpsUpdated: (Int) -> Unit,
+    private val onAudioTrackChanged: (Boolean, String?) -> Unit = { _, _ -> }
 ) {
     private val generation = AtomicInteger(0)
     private val recorderLock = Any()
@@ -83,6 +100,13 @@ class RtspHevcPlayer(
 
     @Volatile
     private var lastVideoHeight: Int = DEFAULT_HEIGHT
+
+    @Volatile
+    private var audioEnabled: Boolean = true
+
+    fun setAudioEnabled(enabled: Boolean) {
+        audioEnabled = enabled
+    }
 
     private class SessionHandle(val id: Int) {
         val running = AtomicBoolean(true)
@@ -298,6 +322,7 @@ class RtspHevcPlayer(
         }
         if (emitIdle) {
             onFpsUpdated(0)
+            onAudioTrackChanged(false, null)
             onStateChanged(StreamState.IDLE, null)
         }
     }
@@ -322,6 +347,12 @@ class RtspHevcPlayer(
         }
     }
 
+    private fun emitAudioTrack(handle: SessionHandle, available: Boolean, label: String?) {
+        if (handle.running.get() && generation.get() == handle.id) {
+            onAudioTrackChanged(available, label)
+        }
+    }
+
     private fun runLoop(handle: SessionHandle, endpoint: RtspEndpoint, surface: Surface, rangeHeader: String) {
         var attempt = 0
         val backoffs = longArrayOf(1500L, 3000L, 5000L)
@@ -337,6 +368,7 @@ class RtspHevcPlayer(
             }
 
             var codec: MediaCodec? = null
+            var audioPlayer: G711AudioPlayer? = null
             var socket: Socket? = null
             var hadLiveFrames = false
 
@@ -395,10 +427,21 @@ class RtspHevcPlayer(
                 }
 
                 val sdpText = descResp.body.toString(StandardCharsets.UTF_8)
-                val videoInfo = parseSdpVideo(sdpText, descUri)
+                val mediaInfo = parseSdpMedia(sdpText, descUri)
+                val videoInfo = mediaInfo.video
+                val audioInfo = mediaInfo.audio
                 Log.i(TAG, "SDP video: mime=${videoInfo.mimeType}, control=${videoInfo.controlUri}")
+                if (audioInfo != null) {
+                    Log.i(
+                        TAG,
+                        "SDP audio: ${audioInfo.encoding}/${audioInfo.sampleRate}ch${audioInfo.channels}, " +
+                            "pt=${audioInfo.payloadType}, control=${audioInfo.controlUri}"
+                    )
+                } else {
+                    Log.i(TAG, "SDP audio: none (or unsupported codec)")
+                }
 
-                // 2. SETUP TCP interleaved (accept response even if server omits "/TCP" in Transport)
+                // 2. SETUP video track TCP interleaved (accept response even if server omits "/TCP" in Transport)
                 val setupHeaders = mutableMapOf(
                     "Transport" to "RTP/AVP/TCP;unicast;interleaved=0-1"
                 )
@@ -429,11 +472,75 @@ class RtspHevcPlayer(
                     throw IOException("SETUP failed: ${setupResp.statusLine}")
                 }
 
+                val videoChannel = parseInterleavedRtpChannel(setupResp.headers["transport"]) ?: 0
                 val sessionHeader = setupResp.headers["session"]
                     ?: throw IOException("SETUP response missing Session header")
                 val sessionId = sessionHeader.substringBefore(';').trim()
                 if (sessionId.isEmpty()) {
                     throw IOException("Empty RTSP Session ID")
+                }
+
+                // 2b. Optional SETUP audio track (must follow video SETUP with the same Session for Yoosee)
+                var activeAudioInfo: SdpAudioInfo? = null
+                var audioChannel = -1
+                if (audioInfo != null) {
+                    try {
+                        val audioSetupHeaders = mutableMapOf(
+                            "Transport" to "RTP/AVP/TCP;unicast;interleaved=2-3",
+                            "Session" to sessionId
+                        )
+                        if (realm != null && nonce != null) {
+                            audioSetupHeaders["Authorization"] = buildDigestAuth(
+                                endpoint.user, endpoint.password, realm, nonce, "SETUP", audioInfo.controlUri
+                            )
+                        }
+                        sendRtspRequest(output, "SETUP", audioInfo.controlUri, cseq++, audioSetupHeaders)
+                        var audioSetupResp = readRtspResponse(input)
+                        Log.i(
+                            TAG,
+                            "SETUP audio -> ${audioSetupResp.statusLine} | Transport=${audioSetupResp.headers["transport"]}"
+                        )
+                        if (audioSetupResp.statusCode == 401) {
+                            val authParams = parseDigestChallenge(audioSetupResp.headers["www-authenticate"])
+                            realm = authParams.first ?: realm
+                            nonce = authParams.second ?: nonce
+                            if (realm != null && nonce != null) {
+                                audioSetupHeaders["Authorization"] = buildDigestAuth(
+                                    endpoint.user, endpoint.password, realm, nonce, "SETUP", audioInfo.controlUri
+                                )
+                                sendRtspRequest(output, "SETUP", audioInfo.controlUri, cseq++, audioSetupHeaders)
+                                audioSetupResp = readRtspResponse(input)
+                                Log.i(
+                                    TAG,
+                                    "SETUP audio (auth) -> ${audioSetupResp.statusLine} | Transport=${audioSetupResp.headers["transport"]}"
+                                )
+                            }
+                        }
+                        if (audioSetupResp.statusCode in 200..299) {
+                            audioChannel = parseInterleavedRtpChannel(audioSetupResp.headers["transport"]) ?: 2
+                            val player = G711AudioPlayer(
+                                encoding = audioInfo.encoding,
+                                sampleRate = audioInfo.sampleRate,
+                                channels = audioInfo.channels
+                            )
+                            if (player.start()) {
+                                audioPlayer = player
+                                activeAudioInfo = audioInfo
+                                emitAudioTrack(handle, true, "${audioInfo.encoding} ${audioInfo.sampleRate / 1000}kHz")
+                            } else {
+                                player.release()
+                                emitAudioTrack(handle, false, null)
+                            }
+                        } else {
+                            Log.w(TAG, "Audio SETUP failed (${audioSetupResp.statusLine}); continuing video-only")
+                            emitAudioTrack(handle, false, null)
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Audio SETUP error (${e.message}); continuing video-only")
+                        emitAudioTrack(handle, false, null)
+                    }
+                } else {
+                    emitAudioTrack(handle, false, null)
                 }
 
                 // 3. PLAY
@@ -509,8 +616,7 @@ class RtspHevcPlayer(
                             val packetLen = (lenHi shl 8) or lenLo
                             val packet = readExact(input, packetLen)
 
-                            if (ch != 0 || packetLen < 12) continue
-                            rtpPackets++
+                            if (packetLen < 12) continue
 
                             val b0 = packet[0].toInt() and 0xFF
                             val hasPadding = (b0 and 0x20) != 0
@@ -533,6 +639,26 @@ class RtspHevcPlayer(
                                     endOffset -= padLen
                                 }
                             }
+
+                            if (ch == audioChannel && activeAudioInfo != null) {
+                                if (endOffset > offset) {
+                                    val pt = packet[1].toInt() and 0x7F
+                                    if (pt == activeAudioInfo.payloadType || pt == 8 || pt == 0) {
+                                        val isAlaw = if (pt == 8) true else if (pt == 0) false else activeAudioInfo.encoding == "PCMA"
+                                        audioPlayer?.writeRtpPayload(
+                                            packet = packet,
+                                            offset = offset,
+                                            length = endOffset - offset,
+                                            isAlaw = isAlaw,
+                                            enabled = audioEnabled
+                                        )
+                                    }
+                                }
+                                continue
+                            }
+
+                            if (ch != videoChannel) continue
+                            rtpPackets++
                             if (endOffset - offset < 2) continue
 
                             val rtpTs = ((packet[4].toLong() and 0xFF) shl 24) or
@@ -673,9 +799,12 @@ class RtspHevcPlayer(
                     val errMsg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
                     Log.w(TAG, "Stream error (attempt $attempt, hadLive=$hadLiveFrames): $errMsg", e)
                     emitFps(handle, 0)
+                    emitAudioTrack(handle, false, null)
                     emitState(handle, StreamState.RECONNECTING, "Reconnecting #$attempt: $errMsg")
                 }
             } finally {
+                audioPlayer?.release()
+                audioPlayer = null
                 try {
                     codec?.stop()
                 } catch (_: Exception) {
@@ -1010,6 +1139,109 @@ class RtspHevcPlayer(
         }
     }
 
+    private class G711AudioPlayer(
+        val encoding: String,
+        private val sampleRate: Int,
+        private val channels: Int
+    ) {
+        private var track: AudioTrack? = null
+        private var pcmBuffer = ShortArray(640)
+        private var wasEnabled = false
+
+        fun start(): Boolean {
+            return try {
+                val channelMask = if (channels >= 2) {
+                    AudioFormat.CHANNEL_OUT_STEREO
+                } else {
+                    AudioFormat.CHANNEL_OUT_MONO
+                }
+                val minBufBytes = AudioTrack.getMinBufferSize(
+                    sampleRate,
+                    channelMask,
+                    AudioFormat.ENCODING_PCM_16BIT
+                )
+                if (minBufBytes <= 0) {
+                    Log.w(TAG, "AudioTrack invalid minBufferSize=$minBufBytes for $sampleRate Hz")
+                    return false
+                }
+                val targetBytes = maxOf(minBufBytes, (sampleRate / 10) * 2 * channels.coerceAtLeast(1))
+                val audioTrack = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(channelMask)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(targetBytes)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+                audioTrack.play()
+                track = audioTrack
+                wasEnabled = true
+                Log.i(TAG, "AudioTrack started: $encoding ${sampleRate}Hz ch=$channels buf=${targetBytes}B")
+                true
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to start AudioTrack: ${e.message}", e)
+                false
+            }
+        }
+
+        fun writeRtpPayload(packet: ByteArray, offset: Int, length: Int, isAlaw: Boolean, enabled: Boolean) {
+            val t = track ?: return
+            if (!enabled) {
+                if (wasEnabled) {
+                    try {
+                        t.pause()
+                        t.flush()
+                    } catch (_: Exception) {
+                    }
+                    wasEnabled = false
+                }
+                return
+            }
+            if (!wasEnabled) {
+                try {
+                    t.play()
+                } catch (_: Exception) {
+                }
+                wasEnabled = true
+            }
+            if (pcmBuffer.size < length) {
+                pcmBuffer = ShortArray(length)
+            }
+            val table = if (isAlaw) ALAW_TO_PCM else ULAW_TO_PCM
+            for (i in 0 until length) {
+                pcmBuffer[i] = table[packet[offset + i].toInt() and 0xFF]
+            }
+            try {
+                t.write(pcmBuffer, 0, length, AudioTrack.WRITE_NON_BLOCKING)
+            } catch (_: Exception) {
+            }
+        }
+
+        fun release() {
+            val t = track ?: return
+            track = null
+            try {
+                t.pause()
+                t.flush()
+                t.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                t.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     companion object {
         private const val TAG = "HomeCamRtsp"
         private const val CONNECT_TIMEOUT_MS = 6000
@@ -1020,6 +1252,37 @@ class RtspHevcPlayer(
         private val START_CODE = byteArrayOf(0, 0, 0, 1)
         private val REALM_PATTERN = Pattern.compile("realm=\"([^\"]+)\"", Pattern.CASE_INSENSITIVE)
         private val NONCE_PATTERN = Pattern.compile("nonce=\"([^\"]+)\"", Pattern.CASE_INSENSITIVE)
+        private val INTERLEAVED_PATTERN = Pattern.compile("interleaved=(\\d+)(?:-(\\d+))?", Pattern.CASE_INSENSITIVE)
+        private val ALAW_TO_PCM = ShortArray(256) { decodeAlawSample(it) }
+        private val ULAW_TO_PCM = ShortArray(256) { decodeUlawSample(it) }
+
+        private fun decodeAlawSample(aVal: Int): Short {
+            val v = (aVal xor 0x55) and 0xFF
+            var t = (v and 0x0F) shl 4
+            val seg = (v and 0x70) ushr 4
+            when (seg) {
+                0 -> t += 8
+                1 -> t += 0x108
+                else -> {
+                    t += 0x108
+                    t = t shl (seg - 1)
+                }
+            }
+            return (if ((v and 0x80) != 0) t else -t).toShort()
+        }
+
+        private fun decodeUlawSample(uVal: Int): Short {
+            val v = uVal.inv() and 0xFF
+            var t = (((v and 0x0F) shl 3) + 0x84) shl ((v and 0x70) ushr 4)
+            t -= 0x84
+            return (if ((v and 0x80) != 0) -t else t).toShort()
+        }
+
+        private fun parseInterleavedRtpChannel(transport: String?): Int? {
+            if (transport.isNullOrBlank()) return null
+            val m = INTERLEAVED_PATTERN.matcher(transport)
+            return if (m.find()) m.group(1)?.toIntOrNull() else null
+        }
 
         private fun parseRtspUrl(raw: String): RtspEndpoint {
             if (!raw.startsWith("rtsp://", ignoreCase = true)) {
@@ -1179,20 +1442,45 @@ class RtspHevcPlayer(
             return RtspResponse(statusLine, statusCode, headers, body)
         }
 
-        private fun parseSdpVideo(sdp: String, baseUri: String): SdpVideoInfo {
-            var inVideo = false
+        private fun parseSdpMedia(sdp: String, baseUri: String): SdpMediaInfo {
+            var section = "" // "video" or "audio"
             var mimeType = MediaFormat.MIMETYPE_VIDEO_HEVC
-            var control: String? = null
+            var videoControl: String? = null
             var vps: ByteArray? = null
             var sps: ByteArray? = null
             var pps: ByteArray? = null
 
+            var audioPt = -1
+            var audioControl: String? = null
+            var audioEncoding: String? = null
+            var audioSampleRate = 8000
+            var audioChannels = 1
+
             for (rawLine in sdp.lines()) {
                 val line = rawLine.trim()
                 when {
-                    line.startsWith("m=video") -> inVideo = true
-                    line.startsWith("m=") -> inVideo = false
-                    inVideo && line.startsWith("a=rtpmap:") -> {
+                    line.startsWith("m=video") -> section = "video"
+                    line.startsWith("m=audio") -> {
+                        section = "audio"
+                        val parts = line.split(Regex("\\s+"))
+                        if (parts.size >= 4) {
+                            audioPt = parts[3].toIntOrNull() ?: -1
+                            when (audioPt) {
+                                8 -> {
+                                    audioEncoding = "PCMA"
+                                    audioSampleRate = 8000
+                                    audioChannels = 1
+                                }
+                                0 -> {
+                                    audioEncoding = "PCMU"
+                                    audioSampleRate = 8000
+                                    audioChannels = 1
+                                }
+                            }
+                        }
+                    }
+                    line.startsWith("m=") -> section = ""
+                    section == "video" && line.startsWith("a=rtpmap:") -> {
                         val upper = line.uppercase(Locale.ROOT)
                         if (upper.contains("H265/") || upper.contains("HEVC/")) {
                             mimeType = MediaFormat.MIMETYPE_VIDEO_HEVC
@@ -1200,17 +1488,16 @@ class RtspHevcPlayer(
                             mimeType = MediaFormat.MIMETYPE_VIDEO_AVC
                         }
                     }
-                    inVideo && line.startsWith("a=control:") -> {
-                        control = line.substringAfter("a=control:").trim()
+                    section == "video" && line.startsWith("a=control:") -> {
+                        videoControl = line.substringAfter("a=control:").trim()
                     }
-                    inVideo && line.startsWith("a=fmtp:") -> {
-                        val lower = line
+                    section == "video" && line.startsWith("a=fmtp:") -> {
                         if (mimeType == MediaFormat.MIMETYPE_VIDEO_HEVC) {
-                            vps = extractSdpBase64Param(lower, "sprop-vps=")
-                            sps = extractSdpBase64Param(lower, "sprop-sps=")
-                            pps = extractSdpBase64Param(lower, "sprop-pps=")
+                            vps = extractSdpBase64Param(line, "sprop-vps=")
+                            sps = extractSdpBase64Param(line, "sprop-sps=")
+                            pps = extractSdpBase64Param(line, "sprop-pps=")
                         } else {
-                            val pair = extractSdpBase64ParamRaw(lower, "sprop-parameter-sets=")
+                            val pair = extractSdpBase64ParamRaw(line, "sprop-parameter-sets=")
                             if (pair != null) {
                                 val parts = pair.split(',')
                                 if (parts.isNotEmpty()) sps = safeBase64Decode(parts[0])
@@ -1218,22 +1505,60 @@ class RtspHevcPlayer(
                             }
                         }
                     }
+                    section == "audio" && line.startsWith("a=rtpmap:") -> {
+                        val body = line.substringAfter("a=rtpmap:").trim()
+                        val spaceIdx = body.indexOf(' ')
+                        if (spaceIdx > 0) {
+                            val pt = body.substring(0, spaceIdx).toIntOrNull()
+                            val spec = body.substring(spaceIdx + 1).trim()
+                            val parts = spec.split('/')
+                            val enc = parts.getOrNull(0)?.uppercase(Locale.ROOT)
+                            val rate = parts.getOrNull(1)?.toIntOrNull() ?: 8000
+                            val ch = parts.getOrNull(2)?.toIntOrNull() ?: 1
+                            if (enc == "PCMA" || enc == "PCMU") {
+                                if (audioPt < 0 || pt == audioPt || audioEncoding == null) {
+                                    audioPt = pt ?: audioPt
+                                    audioEncoding = enc
+                                    audioSampleRate = rate.coerceIn(8000, 48000)
+                                    audioChannels = ch.coerceIn(1, 2)
+                                }
+                            }
+                        }
+                    }
+                    section == "audio" && line.startsWith("a=control:") -> {
+                        audioControl = line.substringAfter("a=control:").trim()
+                    }
                 }
             }
 
-            val resolvedControl = when {
-                control.isNullOrBlank() || control == "*" -> "$baseUri/track1"
-                control.startsWith("rtsp://", ignoreCase = true) -> control
-                else -> "${baseUri.trimEnd('/')}/${control.trimStart('/')}"
-            }
-
-            return SdpVideoInfo(
+            val resolvedVideoControl = resolveControlUri(baseUri, videoControl, "track1")
+            val videoInfo = SdpVideoInfo(
                 mimeType = mimeType,
-                controlUri = resolvedControl,
+                controlUri = resolvedVideoControl,
                 sps = sps,
                 pps = pps,
                 vps = vps
             )
+            val audioInfo = if (audioEncoding != null && audioPt >= 0) {
+                SdpAudioInfo(
+                    encoding = audioEncoding,
+                    payloadType = audioPt,
+                    sampleRate = audioSampleRate,
+                    channels = audioChannels,
+                    controlUri = resolveControlUri(baseUri, audioControl, "track2")
+                )
+            } else {
+                null
+            }
+            return SdpMediaInfo(video = videoInfo, audio = audioInfo)
+        }
+
+        private fun resolveControlUri(baseUri: String, control: String?, fallbackTrack: String): String {
+            return when {
+                control.isNullOrBlank() || control == "*" -> "$baseUri/$fallbackTrack"
+                control.startsWith("rtsp://", ignoreCase = true) -> control
+                else -> "${baseUri.trimEnd('/')}/${control.trimStart('/')}"
+            }
         }
 
         private fun extractSdpBase64Param(fmtp: String, key: String): ByteArray? {

@@ -47,7 +47,15 @@ Verified against `192.168.1.168`:
 | System Reboot | `tds:SystemReboot` | Implemented (best-effort) | ✅ OK |
 | Events (PullPoint) | `CreatePullPointSubscription`, `PullMessages` | ❌ Closed by fw | ✅ OK |
 | Recording / Replay (Profile G) | `GetRecordings`, `FindRecordings`, `GetReplayUri` | ❌ Closed by fw | ✅ OK |
-| Local Event Recording & Playback | Android `MediaMuxer` + `MediaPlayer` | ✅ Works locally (`.mp4`) | ✅ Works locally (`.mp4`) |
+| Live Audio (1-way) | RTSP `track2` (`m=audio`) | ✅ `/onvif1`: `PCMA/16000` (❌ `/onvif2`: no audio) | ✅ `PCMA`/`PCMU` |
+| Two-Way Audio (Talkback) | RTSP `backchannel` / `GetAudioOutputs` | ❌ Ignored / closed by fw | Depends on camera |
+| Local Event Recording & Playback | Android `MediaMuxer` + `MediaPlayer` | ✅ Works locally (`.mp4`, video-only) | ✅ Works locally (`.mp4`, video-only) |
+
+## Audio Hardware Notes (`192.168.1.168`, fw `46.00.53`)
+
+- **1-way live audio (`/onvif1`)**: SDP advertises `m=audio 0 RTP/AVP 8` / `a=rtpmap:8 PCMA/16000` on `track2` (note: ONVIF `GetProfiles` misreports `G711 / 8 kHz`, while actual SDP and RTP timing are **16 kHz**, 320 bytes / 20 ms per packet). `track2` must be `SETUP` **after** `track1` using the same `Session`.
+- **Substream (`/onvif2`)**: video only (no `m=audio`).
+- **2-way talkback**: `DESCRIBE` with `Require: www.onvif.org/ver20/backchannel` returns no backchannel track; ONVIF `GetAudioDecoderConfigurations`, `GetAudioOutputConfigurations`, and `GetAudioOutputs` close the TCP socket immediately.
 
 ## Architecture
 

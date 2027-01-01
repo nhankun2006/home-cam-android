@@ -8,7 +8,8 @@ App Android siêu nhẹ (**Kotlin + Jetpack Compose**) để xem trực tiếp l
 - **Direct RTSP TCP-interleaved client (`RtspHevcPlayer.kt`)**:
   - Xử lý Digest Auth (`realm="HIipCamera"`), URL-decode ký tự đặc biệt (`%40` → `@`).
   - Vượt qua quirk Yoosee khi server trả `Transport: RTP/AVP;...;interleaved=0-1` (thiếu `/TCP`).
-  - Decode bằng hardware `MediaCodec` (`video/hevc`, low-latency), keep-alive `OPTIONS` mỗi 25s, **auto-reconnect**.
+  - Decode video bằng hardware `MediaCodec` (`video/hevc`, low-latency), keep-alive `OPTIONS` mỗi 25s, **auto-reconnect**.
+  - **Audio live 1 chiều (`AudioTrack`)**: tự `SETUP` `track2` (`interleaved=2-3`) sau video track, decode **G.711 A-law (`PCMA`) / μ-law (`PCMU`)** theo sample rate thực từ SDP (Yoosee `/onvif1` là `PCMA/16000`, `/onvif2` không có audio), kèm nút **Mute / Sound** (lưu trạng thái). *(Đàm thoại 2 chiều chưa hỗ trợ do firmware Yoosee không mở RTSP backchannel/ONVIF audio output; ghi `.mp4` qua `REC` hiện chỉ có video.)*
 - **Điều khiển ONVIF đầy đủ (`OnvifClient.kt`)**:
   - Tự động kết nối ONVIF (`port 5000` mặc định, sửa được trong nút **URL**).
   - PTZ: D-Pad nhấn-giữ để xoay (`ContinuousMove` / `Stop` với fallback `ContinuousMove(0,0,0)` cho Yoosee), Zoom `Z− / Z+`, `Home`, chọn tốc độ (`0.3 / 0.6 / 1.0`).
