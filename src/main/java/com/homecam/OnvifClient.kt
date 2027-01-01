@@ -127,12 +127,19 @@ class OnvifClient(private val config: OnvifConfig) {
     @Volatile
     private var cachedCaps: OnvifCapabilities? = null
 
+    @Volatile
+    private var workingUrl: String? = null
+
+    @Volatile
+    private var ptzStopSupported: Boolean = true
+
     private fun candidateUrls(preferred: String?): List<String> {
         val urls = LinkedHashSet<String>()
+        workingUrl?.let { urls.add(it) }
+        urls.add(config.deviceServiceUrl)
         if (!preferred.isNullOrBlank() && preferred.contains(config.host)) {
             urls.add(preferred)
         }
-        urls.add(config.deviceServiceUrl)
         return urls.toList()
     }
 
@@ -235,6 +242,9 @@ class OnvifClient(private val config: OnvifConfig) {
     }
 
     suspend fun stopPtz(profileToken: String): OnvifResult<Unit> = withContext(Dispatchers.IO) {
+        if (!ptzStopSupported) {
+            return@withContext continuousMove(profileToken, 0f, 0f, 0f)
+        }
         val body = """
             <tptz:Stop>
               <tptz:ProfileToken>${escapeXml(profileToken)}</tptz:ProfileToken>
@@ -243,13 +253,20 @@ class OnvifClient(private val config: OnvifConfig) {
             </tptz:Stop>
         """.trimIndent()
         val urls = candidateUrls(cachedCaps?.ptzXAddr)
-        when (val res = callSoap(urls, body, "http://www.onvif.org/ver20/ptz/wsdl/Stop")) {
+        // Only try the primary working endpoint first to avoid multi-round-trip lag on release.
+        val primaryOnly = listOf(urls.first())
+        when (val res = callSoap(primaryOnly, body, "http://www.onvif.org/ver20/ptz/wsdl/Stop")) {
             is OnvifResult.Ok -> {
                 Log.d(TAG, "PTZ Stop OK")
                 OnvifResult.Ok(Unit)
             }
-            // Yoosee firmware closes the socket on tptz:Stop; fall back to zero velocity ContinuousMove.
-            is OnvifResult.Unsupported, is OnvifResult.Error -> {
+            // Yoosee firmware closes the socket on tptz:Stop; remember it and send zero-velocity move directly.
+            is OnvifResult.Unsupported -> {
+                ptzStopSupported = false
+                Log.d(TAG, "PTZ Stop unsupported -> caching fallback to ContinuousMove(0,0,0)")
+                continuousMove(profileToken, 0f, 0f, 0f)
+            }
+            is OnvifResult.Error -> {
                 Log.d(TAG, "PTZ Stop fallback -> ContinuousMove(0,0,0)")
                 continuousMove(profileToken, 0f, 0f, 0f)
             }
@@ -508,6 +525,7 @@ class OnvifClient(private val config: OnvifConfig) {
                 val respText = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
 
                 if (code in 200..299 && !respText.contains(":Fault") && !respText.contains("<Fault")) {
+                    workingUrl = urlStr
                     return OnvifResult.Ok(respText)
                 }
 

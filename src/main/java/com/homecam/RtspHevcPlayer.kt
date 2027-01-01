@@ -345,11 +345,11 @@ class RtspHevcPlayer(
                 socket = Socket()
                 handle.socket = socket
                 socket.tcpNoDelay = true
-                socket.receiveBufferSize = 256 * 1024
+                socket.receiveBufferSize = 64 * 1024
                 socket.connect(InetSocketAddress(endpoint.host, endpoint.port), CONNECT_TIMEOUT_MS)
                 socket.soTimeout = READ_TIMEOUT_MS
 
-                val input = BufferedInputStream(socket.getInputStream(), 64 * 1024)
+                val input = BufferedInputStream(socket.getInputStream(), 16 * 1024)
                 val output = socket.getOutputStream()
 
                 var cseq = 1
@@ -895,10 +895,10 @@ class RtspHevcPlayer(
         private fun feedDecoder(dec: MediaCodec, nal: ByteArray, ptsUs: Long, flags: Int) {
             drainOutputs(dec)
 
-            var inputIndex = dec.dequeueInputBuffer(10_000L)
+            var inputIndex = dec.dequeueInputBuffer(4_000L)
             if (inputIndex < 0) {
                 drainOutputs(dec)
-                inputIndex = dec.dequeueInputBuffer(10_000L)
+                inputIndex = dec.dequeueInputBuffer(4_000L)
             }
             if (inputIndex >= 0) {
                 val buf = dec.getInputBuffer(inputIndex) ?: return
@@ -920,10 +920,13 @@ class RtspHevcPlayer(
         }
 
         private fun drainOutputs(dec: MediaCodec) {
+            var pendingIndex = -1
+            var pendingHasData = false
+
             while (handle.running.get()) {
                 val outIndex = dec.dequeueOutputBuffer(bufferInfo, 0L)
                 when {
-                    outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> return
+                    outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> break
                     outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         val fmt = dec.outputFormat
                         val width = readFormatWidth(fmt)
@@ -936,25 +939,34 @@ class RtspHevcPlayer(
                         }
                     }
                     outIndex >= 0 -> {
-                        val render = surface.isValid && bufferInfo.size > 0
-                        dec.releaseOutputBuffer(outIndex, render)
-                        if (render) {
-                            if (!firstFrameReported) {
-                                firstFrameReported = true
-                                onFirstFrame()
-                            }
-                            frameCount++
-                            val now = SystemClock.elapsedRealtime()
-                            val elapsed = now - fpsWindowStartMs
-                            if (elapsed >= 1000L) {
-                                val fps = ((frameCount * 1000L) / elapsed).toInt()
-                                onFps(fps)
-                                frameCount = 0
-                                fpsWindowStartMs = now
-                            }
+                        // Drop stale queued frame if a newer decoded frame is already ready.
+                        if (pendingIndex >= 0) {
+                            dec.releaseOutputBuffer(pendingIndex, false)
                         }
+                        pendingIndex = outIndex
+                        pendingHasData = bufferInfo.size > 0
                     }
-                    else -> return
+                    else -> break
+                }
+            }
+
+            if (pendingIndex >= 0) {
+                val render = surface.isValid && pendingHasData
+                dec.releaseOutputBuffer(pendingIndex, render)
+                if (render) {
+                    if (!firstFrameReported) {
+                        firstFrameReported = true
+                        onFirstFrame()
+                    }
+                    frameCount++
+                    val now = SystemClock.elapsedRealtime()
+                    val elapsed = now - fpsWindowStartMs
+                    if (elapsed >= 1000L) {
+                        val fps = ((frameCount * 1000L) / elapsed).toInt()
+                        onFps(fps)
+                        frameCount = 0
+                        fpsWindowStartMs = now
+                    }
                 }
             }
         }
