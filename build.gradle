@@ -27,6 +27,8 @@ if (localPropsFile.exists()) {
 }
 def defaultRtspBase = (localProps.getProperty('rtsp.base') ?: '').replace('"', '\\"')
 def defaultNvrBase = (localProps.getProperty('nvr.base') ?: 'http://100.122.199.127:8080').replace('"', '\\"')
+def defaultWebRtcBase = (localProps.getProperty('webrtc.base') ?: '').replace('"', '\\"')
+def defaultWebRtcStream = (localProps.getProperty('webrtc.stream') ?: 'cam1').replace('"', '\\"')
 
 android {
     namespace 'com.homecam'
@@ -36,10 +38,12 @@ android {
         applicationId "com.homecam"
         minSdk 24
         targetSdk 35
-        versionCode 3
-        versionName "2.3"
+        versionCode 4
+        versionName "2.4"
         buildConfigField "String", "DEFAULT_RTSP_BASE", "\"${defaultRtspBase}\""
         buildConfigField "String", "DEFAULT_NVR_BASE", "\"${defaultNvrBase}\""
+        buildConfigField "String", "DEFAULT_WEBRTC_BASE", "\"${defaultWebRtcBase}\""
+        buildConfigField "String", "DEFAULT_WEBRTC_STREAM", "\"${defaultWebRtcStream}\""
     }
 
     buildFeatures {

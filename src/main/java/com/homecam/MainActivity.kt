@@ -117,6 +117,7 @@ private val HomeCamColorScheme = darkColorScheme(
 
 private enum class ActivePanel { NONE, PTZ, PLAYBACK, SETTINGS }
 private enum class PlaybackTab { VPS, LOCAL }
+private enum class LiveTransport { RTSP, WEBRTC }
 
 class MainActivity : ComponentActivity() {
 
@@ -137,6 +138,9 @@ class MainActivity : ComponentActivity() {
 
     private var rtspBase by mutableStateOf("")
     private var nvrBase by mutableStateOf("")
+    private var webrtcBase by mutableStateOf("")
+    private var webrtcStream by mutableStateOf("cam1")
+    private var liveTransport by mutableStateOf(LiveTransport.RTSP)
     private var onvifPort by mutableIntStateOf(5000)
     private var currentCam by mutableIntStateOf(1)
     private var userWantsPlaying by mutableStateOf(true)
@@ -187,14 +191,27 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        HappyEyeballs.init(applicationContext)
 
         rtspBase = prefs.getString("rtsp_base", BuildConfig.DEFAULT_RTSP_BASE).orEmpty()
         nvrBase = prefs.getString("nvr_base", BuildConfig.DEFAULT_NVR_BASE).orEmpty()
             .ifBlank { BuildConfig.DEFAULT_NVR_BASE }
+        webrtcBase = prefs.getString("webrtc_base", BuildConfig.DEFAULT_WEBRTC_BASE).orEmpty()
+        webrtcStream = prefs.getString("webrtc_stream", BuildConfig.DEFAULT_WEBRTC_STREAM).orEmpty()
+            .ifBlank { "cam1" }
+        val savedTransport = prefs.getString("live_transport", null)
+        liveTransport = when {
+            savedTransport == "WEBRTC" -> LiveTransport.WEBRTC
+            savedTransport == "RTSP" -> LiveTransport.RTSP
+            webrtcBase.isNotBlank() && rtspBase.isBlank() -> LiveTransport.WEBRTC
+            else -> LiveTransport.RTSP
+        }
         onvifPort = prefs.getInt("onvif_port", 5000).coerceIn(1, 65535)
         currentCam = prefs.getInt("cam_index", 1).coerceIn(1, 2)
         audioEnabled = prefs.getBoolean("audio_enabled", true)
-        if (rtspBase.isBlank()) {
+        if ((liveTransport == LiveTransport.RTSP && rtspBase.isBlank()) ||
+            (liveTransport == LiveTransport.WEBRTC && webrtcBase.isBlank())
+        ) {
             activePanel = ActivePanel.SETTINGS
             userWantsPlaying = false
         }
@@ -264,6 +281,9 @@ class MainActivity : ComponentActivity() {
                     fps = fps,
                     rtspBase = rtspBase,
                     nvrBase = nvrBase,
+                    webrtcBase = webrtcBase,
+                    webrtcStream = webrtcStream,
+                    liveTransport = liveTransport,
                     onvifPort = onvifPort,
                     currentCam = currentCam,
                     isPlaying = userWantsPlaying,
@@ -336,9 +356,12 @@ class MainActivity : ComponentActivity() {
                         rtspPlayer.setAudioEnabled(audioEnabled)
                         savePrefs()
                     },
-                    onSaveSettings = { newBase, newNvrBase, newPort ->
+                    onSaveSettings = { newBase, newNvrBase, newWebRtcBase, newWebRtcStream, newTransport, newPort ->
                         rtspBase = newBase.trim()
                         nvrBase = NvrClient.normalizeNvrBaseUrl(newNvrBase)
+                        webrtcBase = normalizeWebRtcBaseUrl(newWebRtcBase)
+                        webrtcStream = newWebRtcStream.trim().ifBlank { "cam1" }
+                        liveTransport = newTransport
                         onvifPort = newPort.coerceIn(1, 65535)
                         savePrefs()
                         activePanel = ActivePanel.NONE
@@ -348,12 +371,35 @@ class MainActivity : ComponentActivity() {
                         nvrRecordings = emptyList()
                         nvrTotal = 0
                         nvrMessage = null
-                        if (rtspBase.isNotBlank()) {
+                        val hasLiveTarget = if (liveTransport == LiveTransport.WEBRTC) {
+                            webrtcBase.isNotBlank()
+                        } else {
+                            rtspBase.isNotBlank()
+                        }
+                        if (hasLiveTarget) {
                             returnToLive(forceStart = true)
                         } else {
                             stopAllRecording()
                             userWantsPlaying = false
                             rtspPlayer.stop()
+                        }
+                    },
+                    onWebRtcStateChanged = { state, message ->
+                        if (liveTransport == LiveTransport.WEBRTC &&
+                            playbackClip == null && playbackRemoteRecording == null
+                        ) {
+                            streamState = state
+                            statusDetail = message
+                            updateKeepScreenOn(userWantsPlaying && state != StreamState.IDLE)
+                        }
+                    },
+                    onWebRtcVideoSizeChanged = { w, h ->
+                        if (liveTransport == LiveTransport.WEBRTC &&
+                            playbackClip == null && playbackRemoteRecording == null &&
+                            w > 0 && h > 0
+                        ) {
+                            videoWidth = w
+                            videoHeight = h
                         }
                     },
                     onPtzMove = { pan, tilt, zoom -> movePtz(pan, tilt, zoom) },
@@ -392,7 +438,7 @@ class MainActivity : ComponentActivity() {
                             startMediaPlayerOnSurface(clip.absolutePath, isRemote = false, surface = surface)
                         } else if (remote != null) {
                             startMediaPlayerOnSurface(remote.streamUrl, isRemote = true, surface = surface)
-                        } else if (userWantsPlaying && currentRtspUrl().isNotEmpty()) {
+                        } else if (liveTransport == LiveTransport.RTSP && userWantsPlaying && currentRtspUrl().isNotEmpty()) {
                             rtspPlayer.start(currentRtspUrl(), surface)
                         }
                     },
@@ -444,7 +490,7 @@ class MainActivity : ComponentActivity() {
             } else if (remote != null) {
                 startMediaPlayerOnSurface(remote.streamUrl, isRemote = true, surface = surface)
                 updateKeepScreenOn(true)
-            } else if (userWantsPlaying && currentRtspUrl().isNotEmpty()) {
+            } else if (liveTransport == LiveTransport.RTSP && userWantsPlaying && currentRtspUrl().isNotEmpty()) {
                 rtspPlayer.start(currentRtspUrl(), surface)
                 updateKeepScreenOn(true)
             }
@@ -487,6 +533,9 @@ class MainActivity : ComponentActivity() {
         prefs.edit()
             .putString("rtsp_base", rtspBase.trim())
             .putString("nvr_base", nvrBase.trim())
+            .putString("webrtc_base", webrtcBase.trim())
+            .putString("webrtc_stream", webrtcStream.trim())
+            .putString("live_transport", liveTransport.name)
             .putInt("onvif_port", onvifPort)
             .putInt("cam_index", currentCam)
             .putBoolean("audio_enabled", audioEnabled)
@@ -494,6 +543,21 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun restartStream() {
+        if (liveTransport == LiveTransport.WEBRTC) {
+            stopAllRecording()
+            rtspPlayer.stop()
+            releaseMediaPlayer()
+            if (webrtcBase.isBlank()) {
+                streamState = StreamState.ERROR
+                statusDetail = "Chưa cấu hình go2rtc Funnel URL"
+                activePanel = ActivePanel.SETTINGS
+            } else {
+                streamState = StreamState.CONNECTING
+                statusDetail = "Bắt tay WebRTC qua Funnel..."
+                updateKeepScreenOn(true)
+            }
+            return
+        }
         val url = currentRtspUrl()
         if (url.isEmpty()) {
             streamState = StreamState.ERROR
@@ -944,6 +1008,9 @@ private fun HomeCamScreen(
     fps: Int,
     rtspBase: String,
     nvrBase: String,
+    webrtcBase: String,
+    webrtcStream: String,
+    liveTransport: LiveTransport,
     onvifPort: Int,
     currentCam: Int,
     isPlaying: Boolean,
@@ -981,7 +1048,9 @@ private fun HomeCamScreen(
     onTogglePlay: () -> Unit,
     onToggleRecord: () -> Unit,
     onToggleAudio: () -> Unit,
-    onSaveSettings: (String, String, Int) -> Unit,
+    onSaveSettings: (String, String, String, String, LiveTransport, Int) -> Unit,
+    onWebRtcStateChanged: (StreamState, String?) -> Unit,
+    onWebRtcVideoSizeChanged: (Int, Int) -> Unit,
     onPtzMove: (Float, Float, Float) -> Unit,
     onPtzStop: () -> Unit,
     onPtzHome: () -> Unit,
@@ -1003,6 +1072,9 @@ private fun HomeCamScreen(
 ) {
     var draftUrl by remember(rtspBase) { mutableStateOf(rtspBase) }
     var draftNvrUrl by remember(nvrBase) { mutableStateOf(nvrBase) }
+    var draftWebRtcUrl by remember(webrtcBase) { mutableStateOf(webrtcBase) }
+    var draftWebRtcStream by remember(webrtcStream) { mutableStateOf(webrtcStream) }
+    var draftTransport by remember(liveTransport) { mutableStateOf(liveTransport) }
     var draftPort by remember(onvifPort) { mutableStateOf(onvifPort.toString()) }
     var playbackTab by remember { mutableStateOf(PlaybackTab.VPS) }
     var recElapsedSec by remember { mutableIntStateOf(0) }
@@ -1048,25 +1120,46 @@ private fun HomeCamScreen(
                 Modifier.width(containerW).height(containerW / targetAspect)
             }
 
-            AndroidView(
-                modifier = fittedModifier,
-                factory = { ctx ->
-                    TextureView(ctx).apply {
-                        isOpaque = true
-                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                            override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                                onSurfaceReady(Surface(st))
+            val useWebRtc = !isPlaybackMode && liveTransport == LiveTransport.WEBRTC
+            val activeWebRtcStream = remember(webrtcStream, currentCam) {
+                when {
+                    currentCam == 2 && webrtcStream == "cam1" -> "cam2"
+                    currentCam == 1 && webrtcStream == "cam2" -> "cam1"
+                    else -> webrtcStream
+                }
+            }
+            if (useWebRtc) {
+                WebRtcPlayerView(
+                    baseUrl = webrtcBase,
+                    streamName = activeWebRtcStream,
+                    isPlaying = isPlaying,
+                    audioEnabled = audioEnabled,
+                    modifier = fittedModifier,
+                    onStateChanged = onWebRtcStateChanged,
+                    onVideoSizeChanged = onWebRtcVideoSizeChanged,
+                    onTap = onToggleControls
+                )
+            } else {
+                AndroidView(
+                    modifier = fittedModifier,
+                    factory = { ctx ->
+                        TextureView(ctx).apply {
+                            isOpaque = true
+                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                    onSurfaceReady(Surface(st))
+                                }
+                                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) = Unit
+                                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                    onSurfaceDestroyed()
+                                    return true
+                                }
+                                override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
                             }
-                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) = Unit
-                            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                onSurfaceDestroyed()
-                                return true
-                            }
-                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
                         }
                     }
-                }
-            )
+                )
+            }
         }
 
         // Loading / buffering / reconnecting overlay
@@ -1262,25 +1355,79 @@ private fun HomeCamScreen(
                             modifier = Modifier.padding(12.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text(
-                                text = "RTSP Base URL (encode @ as %40)",
-                                color = Color(0xFFB8C0CC),
-                                fontSize = 12.sp
-                            )
-                            OutlinedTextField(
-                                value = draftUrl,
-                                onValueChange = { draftUrl = it },
-                                singleLine = true,
-                                placeholder = { Text("rtsp://admin:pass%40@192.168.1.168:554") },
-                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = Color(0xFF4F8EF7),
-                                    unfocusedBorderColor = Color(0xFF384355),
-                                    focusedTextColor = Color.White,
-                                    unfocusedTextColor = Color.White
-                                ),
-                                modifier = Modifier.fillMaxWidth()
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                HudChipButton(
+                                    label = "RTSP (LAN/IPv6)",
+                                    active = draftTransport == LiveTransport.RTSP
+                                ) { draftTransport = LiveTransport.RTSP }
+                                HudChipButton(
+                                    label = "WebRTC P2P",
+                                    active = draftTransport == LiveTransport.WEBRTC
+                                ) { draftTransport = LiveTransport.WEBRTC }
+                            }
+                            if (draftTransport == LiveTransport.WEBRTC) {
+                                Text(
+                                    text = "go2rtc Funnel URL (signaling HTTPS, video P2P)",
+                                    color = Color(0xFFB8C0CC),
+                                    fontSize = 12.sp
+                                )
+                                OutlinedTextField(
+                                    value = draftWebRtcUrl,
+                                    onValueChange = { draftWebRtcUrl = it },
+                                    singleLine = true,
+                                    placeholder = { Text("https://laptop.tailxxxx.ts.net") },
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = Color(0xFF4F8EF7),
+                                        unfocusedBorderColor = Color(0xFF384355),
+                                        focusedTextColor = Color.White,
+                                        unfocusedTextColor = Color.White
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Text(
+                                    text = "Stream name (trong go2rtc.yaml)",
+                                    color = Color(0xFFB8C0CC),
+                                    fontSize = 12.sp
+                                )
+                                OutlinedTextField(
+                                    value = draftWebRtcStream,
+                                    onValueChange = { draftWebRtcStream = it },
+                                    singleLine = true,
+                                    placeholder = { Text("cam1") },
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = Color(0xFF4F8EF7),
+                                        unfocusedBorderColor = Color(0xFF384355),
+                                        focusedTextColor = Color.White,
+                                        unfocusedTextColor = Color.White
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            } else {
+                                Text(
+                                    text = "RTSP Base URL (encode @ as %40)",
+                                    color = Color(0xFFB8C0CC),
+                                    fontSize = 12.sp
+                                )
+                                OutlinedTextField(
+                                    value = draftUrl,
+                                    onValueChange = { draftUrl = it },
+                                    singleLine = true,
+                                    placeholder = { Text("rtsp://admin:pass%40@192.168.1.168:554") },
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = Color(0xFF4F8EF7),
+                                        unfocusedBorderColor = Color(0xFF384355),
+                                        focusedTextColor = Color.White,
+                                        unfocusedTextColor = Color.White
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
                             Text(
                                 text = "VPS NVR URL (phát lại qua Tailscale)",
                                 color = Color(0xFFB8C0CC),
@@ -1293,7 +1440,16 @@ private fun HomeCamScreen(
                                 placeholder = { Text("http://100.122.199.127:8080") },
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                                 keyboardActions = KeyboardActions(
-                                    onDone = { onSaveSettings(draftUrl, draftNvrUrl, draftPort.toIntOrNull() ?: 5000) }
+                                    onDone = {
+                                        onSaveSettings(
+                                            draftUrl,
+                                            draftNvrUrl,
+                                            draftWebRtcUrl,
+                                            draftWebRtcStream,
+                                            draftTransport,
+                                            draftPort.toIntOrNull() ?: 5000
+                                        )
+                                    }
                                 ),
                                 colors = OutlinedTextFieldDefaults.colors(
                                     focusedBorderColor = Color(0xFF4F8EF7),
@@ -1330,19 +1486,22 @@ private fun HomeCamScreen(
                                     Text("Reboot", fontSize = 12.sp)
                                 }
                                 Button(
-                                    onClick = { onSaveSettings(draftUrl, draftNvrUrl, draftPort.toIntOrNull() ?: 5000) },
+                                    onClick = {
+                                        onSaveSettings(
+                                            draftUrl,
+                                            draftNvrUrl,
+                                            draftWebRtcUrl,
+                                            draftWebRtcStream,
+                                            draftTransport,
+                                            draftPort.toIntOrNull() ?: 5000
+                                        )
+                                    },
                                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF4F8EF7))
                                 ) {
                                     Text("Save", fontSize = 12.sp)
                                 }
                             }
-                            if (onvifDeviceInfo != null) {
-                                Text(
-                                    text = "${onvifDeviceInfo.manufacturer} ${onvifDeviceInfo.model} • FW ${onvifDeviceInfo.firmwareVersion} • Profile: $onvifProfileToken",
-                                    color = Color(0xFF81C784),
-                                    fontSize = 11.sp
-                                )
-                            } else if (!onvifStatus.isNullOrBlank()) {
+                            if (!onvifStatus.isNullOrBlank()) {
                                 Text(text = onvifStatus, color = Color(0xFFB8C0CC), fontSize = 11.sp)
                             }
                         }
