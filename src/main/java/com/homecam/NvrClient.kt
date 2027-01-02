@@ -75,13 +75,26 @@ sealed class NvrResult<out T> {
 }
 
 class NvrClient(rawBaseUrl: String) {
-    val baseUrl: String = normalizeNvrBaseUrl(rawBaseUrl)
+    private val candidates: List<String> = rawBaseUrl
+        .split(",")
+        .map { normalizeNvrBaseUrl(it) }
+        .filter { it.isNotEmpty() }
+        .distinct()
+
+    val baseUrl: String
+        get() = candidates.firstOrNull().orEmpty()
+
+    private fun resolveActiveBaseUrl(): String {
+        if (candidates.size <= 1) return baseUrl
+        return HappyEyeballs.pickReachableUrl(candidates, timeoutMs = 2500)
+    }
 
     suspend fun fetchDates(): NvrResult<List<NvrDateSummary>> = withContext(Dispatchers.IO) {
-        if (baseUrl.isEmpty()) {
+        if (candidates.isEmpty()) {
             return@withContext NvrResult.Error("Chưa cấu hình URL VPS NVR")
         }
-        when (val res = getJson("$baseUrl/api/recordings/dates")) {
+        val activeBase = resolveActiveBaseUrl()
+        when (val res = getJson("$activeBase/api/recordings/dates", activeBase)) {
             is NvrResult.Error -> res
             is NvrResult.Ok -> {
                 try {
@@ -116,9 +129,10 @@ class NvrClient(rawBaseUrl: String) {
         limit: Int = 100,
         offset: Int = 0
     ): NvrResult<NvrRecordingPage> = withContext(Dispatchers.IO) {
-        if (baseUrl.isEmpty()) {
+        if (candidates.isEmpty()) {
             return@withContext NvrResult.Error("Chưa cấu hình URL VPS NVR")
         }
+        val activeBase = resolveActiveBaseUrl()
         val params = mutableListOf<String>()
         if (!date.isNullOrBlank()) {
             params.add("date=${URLEncoder.encode(date, "UTF-8")}")
@@ -132,8 +146,8 @@ class NvrClient(rawBaseUrl: String) {
         params.add("limit=${limit.coerceIn(1, 500)}")
         params.add("offset=${offset.coerceAtLeast(0)}")
 
-        val url = "$baseUrl/api/recordings?${params.joinToString("&")}"
-        when (val res = getJson(url)) {
+        val url = "$activeBase/api/recordings?${params.joinToString("&")}"
+        when (val res = getJson(url, activeBase)) {
             is NvrResult.Error -> res
             is NvrResult.Ok -> {
                 try {
@@ -147,8 +161,8 @@ class NvrClient(rawBaseUrl: String) {
                             if (id < 0) continue
                             val rawStreamUrl = obj.optString("stream_url", "/api/recordings/$id/stream")
                             val rawThumbUrl = obj.optString("thumb_url", "/api/recordings/$id/thumb")
-                            val fullStreamUrl = resolveUrl(baseUrl, rawStreamUrl)
-                            val fullThumbUrl = resolveUrl(baseUrl, rawThumbUrl)
+                            val fullStreamUrl = resolveUrl(activeBase, rawStreamUrl)
+                            val fullThumbUrl = resolveUrl(activeBase, rawThumbUrl)
                             items.add(
                                 NvrRecording(
                                     id = id,
@@ -175,7 +189,7 @@ class NvrClient(rawBaseUrl: String) {
         }
     }
 
-    private fun getJson(urlStr: String): NvrResult<JSONObject> {
+    private fun getJson(urlStr: String, activeBase: String): NvrResult<JSONObject> {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
@@ -193,11 +207,11 @@ class NvrClient(rawBaseUrl: String) {
                 NvrResult.Error("VPS trả HTTP $code")
             }
         } catch (_: SocketTimeoutException) {
-            NvrResult.Error("Hết thời gian kết nối VPS ($baseUrl). Kiểm tra Tailscale.")
+            NvrResult.Error("Hết thời gian kết nối VPS ($activeBase). Kiểm tra Tailscale.")
         } catch (_: UnknownHostException) {
-            NvrResult.Error("Không tìm thấy host VPS ($baseUrl).")
+            NvrResult.Error("Không tìm thấy host VPS ($activeBase).")
         } catch (_: ConnectException) {
-            NvrResult.Error("Không kết nối được VPS ($baseUrl). Kiểm tra Tailscale & dịch vụ NVR.")
+            NvrResult.Error("Không kết nối được VPS ($activeBase). Kiểm tra Tailscale & dịch vụ NVR.")
         } catch (e: Exception) {
             NvrResult.Error("Lỗi kết nối VPS: ${e.message ?: e.javaClass.simpleName}")
         } finally {

@@ -43,7 +43,7 @@ private data class RtspEndpoint(
     val password: String
 ) {
     val requestUri: String
-        get() = "rtsp://$host:$port$path"
+        get() = "rtsp://${HappyEyeballs.formatHostForUrl(host)}:$port$path"
 }
 
 private data class RtspResponse(
@@ -374,11 +374,17 @@ class RtspHevcPlayer(
 
             try {
                 Log.i(TAG, "Connecting to ${endpoint.requestUri} (attempt ${attempt + 1})")
-                socket = Socket()
+                socket = HappyEyeballs.connect(
+                    host = endpoint.host,
+                    port = endpoint.port,
+                    timeoutMs = CONNECT_TIMEOUT_MS,
+                    configureSocket = { s ->
+                        s.tcpNoDelay = true
+                        s.receiveBufferSize = 64 * 1024
+                    },
+                    isCancelled = { !handle.running.get() || generation.get() != handle.id }
+                )
                 handle.socket = socket
-                socket.tcpNoDelay = true
-                socket.receiveBufferSize = 64 * 1024
-                socket.connect(InetSocketAddress(endpoint.host, endpoint.port), CONNECT_TIMEOUT_MS)
                 socket.soTimeout = READ_TIMEOUT_MS
 
                 val input = BufferedInputStream(socket.getInputStream(), 16 * 1024)
@@ -1315,16 +1321,33 @@ class RtspHevcPlayer(
                 throw IllegalArgumentException("Missing host")
             }
 
-            val portColon = hostPort.lastIndexOf(':')
             val host: String
             val port: Int
-            if (portColon > 0 && !hostPort.contains(']')) {
-                host = hostPort.substring(0, portColon)
-                port = hostPort.substring(portColon + 1).toIntOrNull()
-                    ?: throw IllegalArgumentException("Invalid port")
+            if (hostPort.startsWith("[")) {
+                val closeBracket = hostPort.indexOf(']')
+                if (closeBracket < 0) {
+                    throw IllegalArgumentException("Unclosed IPv6 bracket in host")
+                }
+                host = hostPort.substring(1, closeBracket)
+                val remainder = hostPort.substring(closeBracket + 1)
+                port = if (remainder.startsWith(":")) {
+                    remainder.substring(1).toIntOrNull()
+                        ?: throw IllegalArgumentException("Invalid port")
+                } else if (remainder.isEmpty()) {
+                    554
+                } else {
+                    throw IllegalArgumentException("Invalid host/port syntax")
+                }
             } else {
-                host = hostPort
-                port = 554
+                val portColon = hostPort.lastIndexOf(':')
+                if (portColon > 0) {
+                    host = hostPort.substring(0, portColon)
+                    port = hostPort.substring(portColon + 1).toIntOrNull()
+                        ?: throw IllegalArgumentException("Invalid port")
+                } else {
+                    host = hostPort
+                    port = 554
+                }
             }
 
             return RtspEndpoint(
