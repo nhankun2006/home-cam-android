@@ -6,6 +6,9 @@ build/
 
 # Local config & secrets (DO NOT COMMIT)
 local.properties
+ssh-nvr.local.sh
+go2rtc/go2rtc.yaml
+go2rtc/go2rtc
 *.keystore
 *.jks
 

@@ -1,0 +1,33 @@
+# Copy this file to go2rtc.yaml and replace the camera credentials/IP.
+# Never commit your real go2rtc.yaml containing camera passwords.
+
+streams:
+  # Direct pass-through (zero CPU, keeps original H.265/HEVC + PCMA audio).
+  # Newer Android WebViews support HEVC over WebRTC directly.
+  cam1:
+    - rtsp://admin:YOUR_PASSWORD@192.168.1.168:554/onvif1
+
+  cam2:
+    - rtsp://admin:YOUR_PASSWORD@192.168.1.168:554/onvif2
+
+  # Universal fallback: transcode to H.264 + Opus if a phone's WebView
+  # cannot decode H.265 inside WebRTC.
+  cam1_h264:
+    - ffmpeg:cam1#video=h264#audio=opus
+
+api:
+  # Bind on localhost only; Tailscale Funnel exposes this port over HTTPS.
+  listen: "127.0.0.1:1984"
+  # Allow cross-origin POST /api/webrtc from the Android WebView.
+  origin: "*"
+
+webrtc:
+  # Fixed UDP/TCP port for WebRTC media (optional, helpful if you ever add a firewall rule).
+  listen: ":8555"
+  # STUN servers used by go2rtc to discover public IPv4 & IPv6 candidates for P2P.
+  candidates:
+    - stun:8555
+  ice_servers:
+    - urls:
+        - stun:stun.l.google.com:19302
+        - stun:stun.cloudflare.com:3478
